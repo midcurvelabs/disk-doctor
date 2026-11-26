@@ -523,6 +523,12 @@ class HardProtections(FakeHome):
         for name, path in things.items():
             self.assertIn(str(path), vetoed, f"veto missed {name}")
 
+    def test_veto_allows_private_tmp_and_refuses_other_places(self):
+        """The Pipeline tab's render-temp rule works in /private/tmp; anywhere else outside home and temp is refused."""
+        hit = {v["path"]: v["why"] for v in self.catalog.veto(["/private/tmp/guard-test-not-there/a.mp4", "/tmp/guard-test-b",
+                                                               "/usr/local/guard-test-c", "/Volumes/None/d.mp4"])}
+        self.assertEqual(sorted(hit), ["/Volumes/None/d.mp4", "/usr/local/guard-test-c"], hit)
+
     def test_the_pipeline_rules_are_in_veto(self):
         keep = self.home / "Documents/rik-media/RikGPT/shorts/s1"
         loose = self.home / "Documents/rik-media/RikGPT/shorts/s2"

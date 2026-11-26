@@ -602,15 +602,18 @@ def pipeline_rule(path: str) -> str | None:
 
 def veto(paths: list[str]) -> list[dict]:
     """The paths a clean must not touch, with why: rule 1, the Pipeline rules, then open files (one lsof). When lsof
-    tells nothing, every path is held: a delete never goes ahead on a guess."""
+    tells nothing, every path is held: a delete never goes ahead on a guess. /private/tmp is allowed here on top of the
+    home and temp folders: the Pipeline tab's "Render temp folders" rule clears Rik's own items there (his exception of
+    24 Oct 2026), and the app only offers items he owns."""
     if not paths:
         return []
     tiers.clear_caches()
     held = tiers.Held(tiers.open_files(), tiers.held_prefixes())
+    roots = [tiers.HOME, tiers.user_tmp(), "/private/tmp"]
     out = []
     for raw in paths:
         p = os.path.expanduser(raw)
-        why = tiers.refusal(p) or pipeline_rule(p) or held.who(os.path.realpath(p))
+        why = tiers.refusal(p, roots=roots) or pipeline_rule(p) or held.who(os.path.realpath(p))
         if why:
             out.append({"path": raw, "why": why})
     return out
