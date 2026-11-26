@@ -138,12 +138,14 @@ class Admission(unittest.TestCase):
         r = run("can-start", "heavy", extra=FULL)
         self.assertEqual(r.returncode, 75, r.stdout + r.stderr)
         self.assertEqual(len(r.stdout.strip().splitlines()), 1)
-        self.assertIn("swap 14.2 GB (limit 12)", r.stdout)
+        self.assertIn(f"swap 14.2 GB (limit {CFG['swap_limit_gb']})", r.stdout)
         self.assertIn("Stop first:", r.stdout)
 
     def test_refused_on_pressure_and_on_disk(self):
-        self.assertIn("memory pressure warning",
-                      run("can-start", "server", extra={**QUIET, "DISK_GUARD_FAKE_PRESSURE": "2"}).stdout)
+        # Since 26 Nov 2026 only critical pressure (4) refuses; a warning (2) is normal on this Mac.
+        self.assertEqual(run("can-start", "server", extra={**QUIET, "DISK_GUARD_FAKE_PRESSURE": "2"}).returncode, 0)
+        self.assertIn("memory pressure critical",
+                      run("can-start", "server", extra={**QUIET, "DISK_GUARD_FAKE_PRESSURE": "4"}).stdout)
         self.assertIn("disk free (limit 8)",
                       run("can-start", "heavy", "--quick", extra={**QUIET, "DISK_GUARD_FAKE_FREE_GB": "3"}).stdout)
 
@@ -262,7 +264,8 @@ class Lock(unittest.TestCase):
                         if "waiting, memory guard" in err.read_text():
                             break
                         time.sleep(0.1)
-                    self.assertIn("waiting, memory guard: swap 14.2 GB (limit 12)", err.read_text())
+                    self.assertIn(f"waiting, memory guard: swap 14.2 GB (limit {CFG['swap_limit_gb']})",
+                                  err.read_text())
                     time.sleep(2.5)                                   # a few more rounds of the queue: still waiting
                     self.assertIsNone(job.poll())
                     self.assertFalse(mark.exists())
