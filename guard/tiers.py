@@ -11,6 +11,7 @@ The two script tiers call the existing tools (prune_renders.sh, deliver_cleanup.
 from __future__ import annotations
 
 import fnmatch
+import functools
 import os
 import re
 import shutil
@@ -106,15 +107,16 @@ def older(p: Path, seconds: float) -> bool:
         return False
 
 
-def entry(label, paths=(), cmd=None, measure=None, skip=None, note=None, pre=None, ignore_open=()):
+def entry(label, paths=(), cmd=None, measure=None, skip=None, note=None, pre=None, ignore_open=(), id=None):
     """One line of a tier. paths are deleted directly; cmd is a tool's own clean command measured on `measure`.
     pre is a command run just before the paths are deleted; ignore_open names processes whose open files there do not
-    block the delete (the owner that pre stops)."""
+    block the delete (the owner that pre stops). id is the entry's stable name, so catalog.py can build a category from
+    this same entry (26 Nov 2026); it changes nothing about what a tier deletes."""
     paths = [Path(p) for p in paths if Path(p).exists() and not Path(p).is_symlink()]
     sized = paths if cmd is None else [Path(m) for m in ([measure] if measure else []) if Path(m).exists()]
     return {"label": label, "paths": paths, "cmd": cmd, "bytes": 0 if skip else sum(size(p) for p in sized),
             "measured": [str(p) for p in sized], "skip": skip, "note": note, "pre": pre,
-            "ignore_open": tuple(ignore_open)}
+            "ignore_open": tuple(ignore_open), "id": id}
 
 
 # ---------------------------------------------------------------- engine scratch
@@ -123,15 +125,15 @@ def t_engine():
     busy_engine = running(r"render_talkinghead|remotion (render|bundle)|video-engine.*render")
     out.append(entry("Remotion bundle caches in video-engine",
                      [ENGINE / "video-editor/.bundle-cache", ENGINE / "video-editor/.geom-bundle-cache"],
-                     skip="a video-engine render is running" if busy_engine else None))
+                     skip="a video-engine render is running" if busy_engine else None, id="remotion-bundle-cache"))
     tmp = user_tmp()
     out.append(entry("Remotion temp bundles older than 1 day",
-                     [p for p in tmp.glob("remotion-webpack-bundle-*") if older(p, DAY)]))
+                     [p for p in tmp.glob("remotion-webpack-bundle-*") if older(p, DAY)], id="remotion-temp"))
     hfx = tmp / f"hyperframes-extract-cache-{os.getuid()}"
     busy_hf = running(r"hyperframes(@[0-9.]+)? (check|render|preview)|batch_render")
     frames = [p for p in hfx.glob("hfcache-*") if older(p, DAY)] if busy_hf else [hfx]
     out.append(entry("HyperFrames frame cache" + (", older than 1 day (HyperFrames is running)" if busy_hf else ""),
-                     frames))
+                     frames, id="hf-frame-cache"))
     nexts, kept, uses = [], [], open_files()
     for root, dirs, _files in os.walk(CODE):
         if ".next" in dirs:
@@ -143,15 +145,17 @@ def t_engine():
                 else:
                     nexts.append(d)
         dirs[:] = [x for x in dirs if x not in ("node_modules", ".git", ".next", "target")]
-    out.append(entry("Next.js .next build folders untouched 2+ days", nexts))
+    out.append(entry("Next.js .next build folders untouched 2+ days", nexts, id="next-build"))
     if kept:
-        out.append(entry(".next build folders in use", skip="; ".join(sorted(set(kept)))))
+        out.append(entry(".next build folders in use", skip="; ".join(sorted(set(kept))), id="next-build"))
     pal = HOME / "Library/Caches/PalmierPro"
     if running("palmier"):
         out.append(entry("Palmier image videos older than 1 day (Palmier is open)",
-                         [f for f in (pal / "ImageVideos").rglob("*") if f.is_file() and older(f, DAY)]))
+                         [f for f in (pal / "ImageVideos").rglob("*") if f.is_file() and older(f, DAY)],
+                         id="palmier-cache"))
     else:
-        out.append(entry("Palmier ImageVideos + MediaVisualCache", [pal / "ImageVideos", pal / "MediaVisualCache"]))
+        out.append(entry("Palmier ImageVideos + MediaVisualCache", [pal / "ImageVideos", pal / "MediaVisualCache"],
+                         id="palmier-cache"))
     return out
 
 
@@ -159,18 +163,20 @@ def t_engine():
 def t_packages():
     out = []
     out.append(entry("npm download cache (_cacache)", cmd=["npm", "cache", "clean", "--force"],
-                     measure=HOME / ".npm/_cacache"))
+                     measure=HOME / ".npm/_cacache", id="npm-cache"))
     cmds = commands()
     npx = HOME / ".npm/_npx"
     idle = [p for p in npx.glob("*") if older(p, 2 * DAY) and p.name not in cmds] if npx.is_dir() else []
-    out.append(entry("npx installs untouched 2+ days and not running", idle))
+    out.append(entry("npx installs untouched 2+ days and not running", idle, id="npx"))
     out.append(entry("pnpm store, unreferenced packages only", cmd=["pnpm", "store", "prune"],
-                     measure=HOME / "Library/pnpm/store", note="upper bound: size of the whole store, prune frees less"))
-    out.append(entry("uv cache", cmd=["uv", "cache", "clean"], measure=HOME / ".cache/uv"))
-    out.append(entry("pip cache", cmd=["pip3", "cache", "purge"], measure=HOME / "Library/Caches/pip"))
-    out.append(entry("bun cache", cmd=["bun", "pm", "cache", "rm"], measure=HOME / ".bun/install/cache"))
+                     measure=HOME / "Library/pnpm/store", note="upper bound: size of the whole store, prune frees less",
+                     id="pnpm-store"))
+    out.append(entry("uv cache", cmd=["uv", "cache", "clean"], measure=HOME / ".cache/uv", id="uv-cache"))
+    out.append(entry("pip cache", cmd=["pip3", "cache", "purge"], measure=HOME / "Library/Caches/pip", id="pip-cache"))
+    out.append(entry("bun cache", cmd=["bun", "pm", "cache", "rm"], measure=HOME / ".bun/install/cache",
+                     id="bun-cache"))
     out.append(entry("cargo registry cache + node-gyp headers",
-                     [HOME / ".cargo/registry/cache", HOME / "Library/Caches/node-gyp"]))
+                     [HOME / ".cargo/registry/cache", HOME / "Library/Caches/node-gyp"], id="cargo-registry"))
     return out
 
 
@@ -181,10 +187,12 @@ def t_xcode():
     dd = HOME / "Library/Developer/Xcode/DerivedData"
     return [
         entry("Xcode DerivedData untouched 2+ days", [p for p in dd.glob("*") if p.is_dir() and older(p, 2 * DAY)],
-              skip=busy),
-        entry("/private/tmp *-derived* build folders older than 6 hours", tmp_builds, skip=busy),
+              skip=busy, id="xcode-derived"),
+        entry("/private/tmp *-derived* build folders older than 6 hours", tmp_builds, skip=busy,
+              id="xcode-tmp-derived"),
         entry("disk-doctor Rust target + noop SwiftPM .build",
-              [CODE / "projects/disk-doctor/src-tauri/target", *CODE.glob("projects/noop/Packages/*/.build")]),
+              [CODE / "projects/disk-doctor/src-tauri/target", *CODE.glob("projects/noop/Packages/*/.build")],
+              id="rust-target"),
     ]
 
 
@@ -192,11 +200,11 @@ def t_xcode():
 def t_apps():
     return [
         entry("Chrome web cache (~/Library/Caches/Google)", [HOME / "Library/Caches/Google"],
-              skip="Chrome is open" if app_open("Google Chrome") else None),
+              skip="Chrome is open" if app_open("Google Chrome") else None, id="chrome-cache"),
         entry("Dia web cache", [HOME / "Library/Caches/Dia", HOME / "Library/Caches/company.thebrowser.dia"],
-              skip="Dia is open (quit it to free this)" if app_open("Dia") else None),
+              skip="Dia is open (quit it to free this)" if app_open("Dia") else None, id="dia-cache"),
         entry("Codex temp + cache", [HOME / ".codex/.tmp", HOME / ".codex/cache"],
-              skip="Codex is running" if (app_open("Codex") or running("codex exec")) else None),
+              skip="Codex is running" if (app_open("Codex") or running("codex exec")) else None, id="codex-tmp"),
     ]
 
 
@@ -225,9 +233,9 @@ def t_icloud():
     paths = [p for d in BIRD.glob("*") if d.is_dir() for p in (d / "Assets", d / "MMCS") if p.is_dir()]
     total = sum(size(p) for p in paths)
     if not paths or total < ICLOUD_MIN:
-        return [entry("iCloud Drive download cache under 2 GB", skip="small, left alone")]
+        return [entry("iCloud Drive download cache under 2 GB", skip="small, left alone", id="icloud-bird")]
     return [entry("iCloud Drive download cache (bird Assets + MMCS)", paths, skip=icloud_synced(),
-                  pre=["/usr/bin/killall", "bird"], ignore_open=("bird",),
+                  pre=["/usr/bin/killall", "bird"], ignore_open=("bird",), id="icloud-bird",
                   note="copies of iCloud Drive files; they download again when opened")]
 
 
@@ -240,12 +248,14 @@ def t_old_renders(run=False):
         m = re.match(r"\s+([0-9.]+) GB\s+(\S.*?) \((\d+) old versions\)$", line)
         if m:
             cur = {"label": f"{m.group(2)} ({m.group(3)} old versions)", "paths": [], "cmd": None,
-                   "bytes": int(float(m.group(1)) * 1024 ** 3), "measured": [], "skip": None, "note": None}
+                   "bytes": int(float(m.group(1)) * 1024 ** 3), "measured": [], "skip": None, "note": None,
+                   "id": "old-renders"}
             out.append(cur)
         elif cur and line.strip().startswith("- "):
             cur["measured"].append(line.strip()[2:])
     if r.returncode:
-        out.append(entry("prune_renders.sh", skip=f"failed rc {r.returncode}: {r.stderr.strip()[:200]}"))
+        out.append(entry("prune_renders.sh", skip=f"failed rc {r.returncode}: {r.stderr.strip()[:200]}",
+                         id="old-renders"))
     return out
 
 
@@ -263,7 +273,7 @@ def t_delivered(run=False):
         if m:
             n = float(m.group(2)) * (1e9 if m.group(3) == "GB" else 1e6)
             cur = {"label": m.group(1), "paths": [], "cmd": None, "bytes": int(n), "measured": [], "skip": None,
-                   "note": None}
+                   "note": None, "id": "delivered-shorts"}
             out.append(cur)
         elif cur and line.strip().startswith("- "):
             cur["measured"].append(line.strip()[2:])
@@ -271,9 +281,11 @@ def t_delivered(run=False):
             blocked += 1
     if blocked:
         out.append(entry(f"{blocked} delivered short(s)", skip="deliver_cleanup.py refused (final reel not readable, "
-                                                             "versions pending or regression set)"))
+                                                             "versions pending or regression set)",
+                         id="delivered-shorts"))
     if r.returncode:
-        out.append(entry("deliver_cleanup.py", skip=f"failed rc {r.returncode}: {r.stderr.strip()[:200]}"))
+        out.append(entry("deliver_cleanup.py", skip=f"failed rc {r.returncode}: {r.stderr.strip()[:200]}",
+                         id="delivered-shorts"))
     return out
 
 
@@ -307,7 +319,7 @@ def plan(tier: str):
             who = "could not check open files" if uses is None else next(
                 (f"{c} has it open" for c, _fd, n in uses if inside(n, real) and c not in e["ignore_open"]), None)
             if who:
-                extra.append(entry(str(p).replace(str(HOME), "~"), skip=who))
+                extra.append(entry(str(p).replace(str(HOME), "~"), skip=who, id=e["id"]))
             else:
                 free.append(p)
         if len(free) != len(e["paths"]):
@@ -315,12 +327,119 @@ def plan(tier: str):
     return rows + extra
 
 
+# ---------------------------------------------------------------- hard protections (rule 1 of the one-engine design)
+def state_dir() -> Path:
+    return Path(os.environ.get("DISK_GUARD_STATE") or HOME / ".local/state/disk-guard")
+
+
+def protected_paths() -> list[tuple[Path, str]]:
+    """Files and folders no tier, no category, no manual clean and no queue prune may delete, or delete a parent of."""
+    out = [(HOME / ".cache/hyperframes/history", "HyperFrames version history"),
+           (HOME / "Library/Logs/render-queue.jsonl", "the render queue's history"),
+           (HOME / "Library/Logs/disk-guard.log", "the guard's log"),
+           (HOME / ".local/state/disk-guard", "the guard's state folder"),
+           (state_dir(), "the guard's state folder"),
+           (HOME / "Library/Developer/Xcode/Archives", "Xcode Archives")]
+    if os.environ.get("DISK_GUARD_LOG"):
+        out.append((Path(os.environ["DISK_GUARD_LOG"]), "the guard's log"))
+    return out
+
+
+@functools.lru_cache(maxsize=1 << 16)
+def real_dir(d: str) -> str:
+    return os.path.realpath(d)
+
+
+def normal(p) -> str:
+    """Absolute path with its parent folder resolved and the last name left alone, so a symlink is judged as itself."""
+    s = os.path.abspath(os.fspath(p))
+    parent, name = os.path.split(s)
+    return os.path.join(real_dir(parent), name) if name else s
+
+
+def keeps_protected(d: str) -> str | None:
+    """A `.hyperframes` folder, or an installer in Downloads, within two levels of folder d."""
+    in_downloads = inside(d, str(real_dir(str(HOME / "Downloads"))))
+    stack = [(d, 0)]
+    while stack:
+        cur, depth = stack.pop()
+        try:
+            with os.scandir(cur) as it:
+                for e in it:
+                    if e.name == ".hyperframes":
+                        return f"holds a .hyperframes folder ({e.path})"
+                    if in_downloads and e.name.lower().endswith((".dmg", ".pkg")):
+                        return f"holds an installer ({e.path})"
+                    if depth < 1 and e.name not in ("node_modules", ".git") and e.is_dir(follow_symlinks=False):
+                        stack.append((e.path, depth + 1))
+        except OSError:
+            pass
+    return None
+
+
+def refusal(path, roots=None, derived: bool = False) -> str | None:
+    """Why path must never be deleted, or None. roots: the only folders deletes may happen strictly inside (default
+    $HOME and the user temp folder). derived: also allow /private/tmp/*-derived* (the xcode tier's build folders)."""
+    s = normal(path)
+    home = os.path.realpath(HOME)
+    if s in (home, os.path.join(home, "Documents"), os.path.realpath(CODE)):
+        return "a folder that is never deleted"
+    if "/.cache/hyperframes/history" in s:
+        return "HyperFrames version history"
+    if ".hyperframes" in Path(s).parts:
+        return "a .hyperframes folder or inside one (it links a project to its history)"
+    if s.lower().endswith((".dmg", ".pkg")) and inside(s, real_dir(str(HOME / "Downloads"))):
+        return "an installer in Downloads"
+    for q, why in protected_paths():
+        rq = normal(q)
+        if inside(s, rq):
+            return why
+        if inside(rq, s):
+            return f"holds {why}"
+    base = [home, os.path.realpath(user_tmp())] if roots is None else [os.path.realpath(r) for r in roots]
+    ok = any(s.startswith(r.rstrip("/") + "/") for r in base) or (derived and fnmatch.fnmatch(s, "/private/tmp/*-derived*"))
+    if not ok:
+        return "outside the home and temp folders" if roots is None else "outside the allowed folders"
+    if os.path.isdir(s) and not os.path.islink(s):
+        return keeps_protected(s)
+    return None
+
+
+def clear_caches() -> None:
+    real_dir.cache_clear()
+
+
+class Held:
+    """Which running command holds a path: an open file or working directory at or under it. Built from one lsof listing
+    (open_files()). Every ancestor of every held path is indexed, so a lookup is one dict hit. rows None (lsof told
+    nothing) holds everything: a delete never goes ahead on a guess."""
+
+    def __init__(self, rows, prefixes: tuple[str, ...]):
+        self.unknown, self.by = rows is None, {}
+        for cmd, _fd, n in rows or ():
+            if not n.startswith(prefixes):
+                continue
+            while n:
+                cmds = self.by.setdefault(n, set())
+                if cmd in cmds:
+                    break
+                cmds.add(cmd)
+                n = n.rpartition("/")[0]
+
+    def who(self, real: str, ignore=()) -> str | None:
+        if self.unknown:
+            return "could not check open files"
+        hit = next((c for c in sorted(self.by.get(real, ())) if c not in ignore), None)
+        return f"{hit} has it open" if hit else None
+
+
+def held_prefixes(*extra) -> tuple[str, ...]:
+    return tuple({os.path.realpath(x) + "/" for x in (HOME, user_tmp(), "/private/tmp", *extra)}
+                 | {os.path.realpath(x) for x in (HOME, user_tmp(), "/private/tmp", *extra)})
+
+
 def _safe(p: Path) -> bool:
-    s = str(p)
-    if "/.cache/hyperframes/history" in s or s.rstrip("/") in (str(HOME), str(CODE), str(HOME / "Documents")):
-        return False
-    roots = [str(HOME) + "/", str(user_tmp()).rstrip("/") + "/"]
-    return any(s.startswith(r) for r in roots) or fnmatch.fnmatch(s, "/private/tmp/*-derived*")
+    return refusal(p, derived=True) is None
 
 
 def apply(tier: str, log=print) -> None:

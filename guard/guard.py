@@ -10,6 +10,7 @@
   guard.py sessions                   live Claude sessions, longest idle first
   guard.py orphans                    dev servers, Studios and headless browsers, with owner and RAM (read only)
   guard.py stop <kind> [--run]        dry run; --run only works for a kind in config.json "approved_stop_kinds"
+  guard.py stop-pid PID [--json]      Rik's Stop button: one background tree by its root pid (agents never call it)
   guard.py hook                       PreToolUse hook: reads the event on stdin, exit 2 refuses a heavy command
 
 Labels for `heavy` follow render_queue.sh: "<project>|<clip>|<part>".
@@ -151,16 +152,7 @@ def cmd_sessions(_a) -> int:
     return 0
 
 
-def verdict(c: dict, spare: set[int]) -> str:
-    if c["protected"]:
-        return f"PROTECTED, never stopped ({c['protected']})"
-    if c["connected"]:
-        return "in use: something is connected to it"
-    if c["kind"]:
-        return f"would stop under '{c['kind']}'"
-    if c["pid"] in spare:
-        return f"looks unused, not proven yet (the guard has seen it quiet {c['quiet_h']} h)"
-    return f"left alone (quiet {c['quiet_h']} h as seen by the guard)"
+verdict = machine.verdict
 
 
 def cmd_orphans(_a) -> int:
@@ -197,6 +189,40 @@ def cmd_stop(a) -> int:
         print(f"refused: {err} in {disk_guard.CONFIG}. Only Rik's yes adds a kind.", file=sys.stderr)
         return 3
     print(f"asked {n} process(es) to quit")
+    return 0
+
+
+def stop_pid(pid: int, cfg: dict, rows: list[dict], log=print) -> dict:
+    """Rik's click on one Stop button: SIGTERM one background tree (dev server, Studio or headless browser) by its root
+    pid. It needs no approved_stop_kinds entry, but it goes through every re-check machine.stop does."""
+    row = next((c for c in rows if c["pid"] == pid), None)
+    if row is None:
+        return {"stopped": 0, "refused": f"pid {pid} is not a dev server, Studio or headless browser tree in the current "
+                                         "snapshot"}
+    if row["protected"]:
+        return {"stopped": 0, "refused": f"protected, never stopped ({row['protected']})"}
+    if row["connected"]:
+        return {"stopped": 0, "refused": "something is connected to it"}
+    n, why = machine.stop_row(row, cfg, log, "stop-pid")
+    return {"stopped": n, "refused": why}
+
+
+def cmd_stop_pid(a) -> int:
+    try:
+        cfg = disk_guard.config()
+        rows = picture()["mem"].get("background")
+        if rows is None:
+            raise RuntimeError("could not list processes")
+        res = stop_pid(a.pid, cfg, rows, log=disk_guard.log_file)
+        disk_guard.log_file(f"stop-pid {a.pid} (the app's Stop button): stopped {res['stopped']}"
+                            + (f", refused: {res['refused']}" if res["refused"] else ""))
+    except Exception as err:
+        print(json.dumps({"error": f"{type(err).__name__}: {err}"}))
+        return 1
+    if a.json:
+        print(json.dumps(res))
+    else:
+        print(f"asked {res['stopped']} process(es) to quit" if not res["refused"] else f"refused: {res['refused']}")
     return 0
 
 
@@ -448,6 +474,10 @@ def main() -> int:
     s.add_argument("kind")
     s.add_argument("--run", action="store_true")
     s.set_defaults(fn=cmd_stop)
+    sp = sub.add_parser("stop-pid")
+    sp.add_argument("pid", type=int)
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(fn=cmd_stop_pid)
     sub.add_parser("hook").set_defaults(fn=cmd_hook)
     a = ap.parse_args(argv)
     a.command = command

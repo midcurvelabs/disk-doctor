@@ -10,6 +10,14 @@ sessions, mem, stop, hook) are in guard.py.
   disk_guard.py test-notify           send one test notification
   disk_guard.py install | uninstall   load or remove the launchd job
 
+The app's window onto the guard (26 Nov 2026; `--json` prints one JSON document, errors are {"error": ...} and a non-zero exit):
+  disk_guard.py catalog [--json] [ID...]            scan the one cleanup list (catalog.py): what would go now, and why not
+  disk_guard.py manual-clean [--json] [--dry-run] ID...   the app's button: one run, no approval needed, agents never call it
+  disk_guard.py veto [--json]                       paths on stdin that a clean must not touch, with why
+  disk_guard.py config [--json]                     the effective config, the tiers and stop kinds, what is editable
+  disk_guard.py config-set KEY JSON_VALUE           validate and write one key of config.json (prints `config --json`)
+  disk_guard.py queue-prune [--tmp-only]            the render queue's two cleanups (render_queue.sh calls this)
+
 State (one call for agents):  cat ~/.local/state/disk-guard/status
 """
 from __future__ import annotations
@@ -37,7 +45,7 @@ QUEUE = Path(os.environ.get("RENDER_QUEUE_DIR", "/tmp/render-queue"))
 PAUSE_PREFIX = "disk-guard|sandisk-eject"
 LABEL = "com.rik.disk-guard"
 PLIST = Path.home() / "Library/LaunchAgents" / f"{LABEL}.plist"
-LOG = Path.home() / "Library/Logs/disk-guard.log"
+LOG = Path(os.environ.get("DISK_GUARD_LOG") or Path.home() / "Library/Logs/disk-guard.log")
 GB = 1024 ** 3
 DEFAULTS = {"threshold_gb": 25, "critical_gb": 8, "renotify_hours": 3, "sandisk": "/Volumes/SandiskSSD-Media",
             "approved_tiers": [], "clean_every_min": 30,
@@ -50,6 +58,16 @@ HISTORY_MAX_BYTES = 900_000          # about 3 days of 2-minute samples
 
 def log(msg: str) -> None:
     print(f"{datetime.now():%Y-%m-%d %H:%M:%S} {msg}", flush=True)
+
+
+def log_file(msg: str) -> None:
+    """A line in the log file without printing it: a --json command owns stdout."""
+    try:
+        LOG.parent.mkdir(parents=True, exist_ok=True)
+        with LOG.open("a") as fh:
+            fh.write(f"{datetime.now():%Y-%m-%d %H:%M:%S} {msg}\n")
+    except OSError:
+        pass
 
 
 def config() -> dict:
@@ -127,6 +145,11 @@ def full(cfg: dict, m: dict, keep_samples: bool = False) -> dict:
         log(f"memory snapshot failed: {type(err).__name__}: {err}")
         return m
     snap.update(m["mem"])
+    spare = {c["pid"] for c in machine.unused(snap["background"])}
+    for c in snap["background"]:                     # what the app shows beside each Stop button
+        c["verdict"] = machine.verdict(c, spare)
+        c["can_stop"] = not c["protected"] and not c["connected"]
+    m["stop_first"] = machine.stop_first(snap)
     m["mem"] = snap
     if keep_samples:
         STATE.mkdir(parents=True, exist_ok=True)
@@ -336,6 +359,8 @@ def cmd_check(a) -> int:
         after = auto_clean(m, cfg, not a.no_notify)
         if after is not m:               # cleanup ran: show the new free space without listing processes again
             after["mem"] = {**m["mem"], **after["mem"]}
+            if "stop_first" in m:
+                after["stop_first"] = m["stop_first"]
             log_if_news(after, save(after))
     return 0
 
@@ -433,6 +458,163 @@ def cmd_uninstall(_a) -> int:
     return 0
 
 
+# ---------------------------------------------------------------- the app's window onto the guard (26 Nov 2026)
+NUMBERS = {"swap_limit_gb": ("number", 1, 64), "threshold_gb": ("number", 5, 400), "critical_gb": ("number", 1, 100),
+           "heavy_min_free_gb": ("number", 0, 100), "session_warn_over": ("integer", 1, 50)}
+
+
+def editable() -> dict:
+    """What config-set accepts, in the shape the app reads: {key: {type, min, max, choices}}."""
+    import tiers
+    out = {k: {"type": t, "min": lo, "max": hi, "choices": None} for k, (t, lo, hi) in NUMBERS.items()}
+    out["pressure_limit"] = {"type": "choice", "min": None, "max": None, "choices": [2, 4]}
+    out["approved_tiers"] = {"type": "subset", "min": None, "max": None, "choices": list(tiers.TIERS)}
+    out["approved_stop_kinds"] = {"type": "subset", "min": None, "max": None, "choices": list(machine.STOP_KINDS)}
+    return out
+
+
+def config_doc() -> dict:
+    import tiers
+    return {"config": config(), "tiers": [{"id": k, "title": v[0], "cost": v[1]} for k, v in tiers.TIERS.items()],
+            "stop_kinds": [{"id": k, "description": v} for k, v in machine.STOP_KINDS.items()], "editable": editable()}
+
+
+def validated(key: str, value):
+    spec = editable().get(key)
+    if spec is None:
+        raise ValueError(f"'{key}' is not editable. Editable: {', '.join(editable())}")
+    kind = spec["type"]
+    if kind in ("number", "integer"):
+        ok = isinstance(value, (int, float)) and not isinstance(value, bool)
+        if kind == "integer":
+            ok = isinstance(value, int) and not isinstance(value, bool)
+        if not ok or not spec["min"] <= value <= spec["max"]:
+            raise ValueError(f"{key} must be {'a whole number' if kind == 'integer' else 'a number'} from {spec['min']} "
+                             f"to {spec['max']}")
+        return value
+    if kind == "choice":
+        if isinstance(value, bool) or value not in spec["choices"]:
+            raise ValueError(f"{key} must be one of {spec['choices']}")
+        return value
+    if not isinstance(value, list) or not all(isinstance(v, str) and v in spec["choices"] for v in value):
+        raise ValueError(f"{key} must be a list holding only: {', '.join(spec['choices'])}")
+    return list(dict.fromkeys(value))
+
+
+def emit(doc: dict) -> None:
+    print(json.dumps(doc))
+
+
+def jsoncmd(fn):
+    """--json commands print one document; any failure is {"error": ...} with exit 1 (exit 2 for a bad argument)."""
+    def wrapped(a):
+        try:
+            return fn(a)
+        except ValueError as err:
+            emit({"error": str(err)})
+            return 2
+        except Exception as err:
+            emit({"error": f"{type(err).__name__}: {err}"})
+            return 1
+    return wrapped
+
+
+@jsoncmd
+def cmd_catalog(a) -> int:
+    import catalog
+    try:
+        rows = catalog.scan(a.ids or None, config()["approved_tiers"])
+    except KeyError as err:
+        raise ValueError(err.args[0])
+    out = [catalog.public(r) for r in rows]
+    if a.json:
+        emit({"at": datetime.now().astimezone().isoformat(timespec="seconds"), "categories": out})
+        return 0
+    for c in out:
+        note = f"  HELD: {c['blocked']}" if c["blocked"] else ""
+        print(f"{gb(c['size_bytes']):>10}  risk {c['risk']}  {c['id']:<26} {c['method']:<7} "
+              f"{'one-click' if c['one_click'] else ''}{note}")
+    print(f"\n{gb(sum(c['size_bytes'] for c in out))} in {len(out)} categories. Nothing was deleted.")
+    return 0
+
+
+@jsoncmd
+def cmd_manual_clean(a) -> int:
+    """Rik's button. One run; it never adds a tier to approved_tiers. Only a real run is written to manual.jsonl."""
+    import catalog
+    res = catalog.manual_clean(a.ids, a.dry_run, config()["approved_tiers"])
+    if not a.dry_run:
+        STATE.mkdir(parents=True, exist_ok=True)
+        rec = {"at": datetime.now().astimezone().isoformat(timespec="seconds"), "ids": a.ids,
+               "recovered_bytes": res["recovered_bytes"],
+               "per_category": [{k: r[k] for k in ("id", "recovered_bytes", "trashed_bytes", "error")}
+                                for r in res["per_category"]]}
+        with (STATE / "manual.jsonl").open("a") as fh:
+            fh.write(json.dumps(rec) + "\n")
+        bad = [f"{r['id']}: {r['error']}" for r in res["per_category"] if r["error"]]
+        log_file(f"manual clean (the app's button) {', '.join(a.ids)}: recovered {gb(res['recovered_bytes'])}"
+                 + (f"; held or failed: {'; '.join(bad)}" if bad else ""))
+    if a.json:
+        emit(res)
+        return 0
+    for r in res["per_category"]:
+        print(f"{gb(r['recovered_bytes']):>10}  {r['id']}" + (f"  ({r['error']})" if r["error"] else ""))
+    print(f"\n{'Would recover' if a.dry_run else 'Recovered'} {gb(res['recovered_bytes'])}.")
+    return 0
+
+
+@jsoncmd
+def cmd_veto(a) -> int:
+    import catalog
+    paths = [l.rstrip("\n") for l in sys.stdin if l.strip()]
+    hit = catalog.veto(paths)
+    if a.json:
+        emit({"vetoed": hit})
+    else:
+        for v in hit:
+            print(f"{v['path']}: {v['why']}")
+        print(f"{len(hit)} of {len(paths)} vetoed.")
+    return 0
+
+
+@jsoncmd
+def cmd_config(a) -> int:
+    doc = config_doc()
+    if a.json:
+        emit(doc)
+    else:
+        for k, v in doc["config"].items():
+            print(f"{k} = {json.dumps(v)}" + ("   (editable)" if k in doc["editable"] else ""))
+    return 0
+
+
+@jsoncmd
+def cmd_config_set(a) -> int:
+    try:
+        value = json.loads(a.value)
+    except ValueError:
+        raise ValueError(f"{a.value!r} is not JSON (strings need quotes, lists need brackets)")
+    value = validated(a.key, value)
+    try:
+        data = json.loads(CONFIG.read_text())
+    except FileNotFoundError:
+        data = {}
+    except ValueError:
+        raise RuntimeError(f"{CONFIG} is not valid JSON, left untouched")
+    old = data.get(a.key, config()[a.key])
+    data[a.key] = value
+    CONFIG.parent.mkdir(parents=True, exist_ok=True)
+    write_atomic(CONFIG, json.dumps(data, indent=2) + "\n")
+    log_file(f"config-set {a.key}: {json.dumps(old)} -> {json.dumps(value)}")
+    emit(config_doc())
+    return 0
+
+
+def cmd_queue_prune(a) -> int:
+    import queue_prune
+    return queue_prune.run(tmp_only=a.tmp_only)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -449,6 +631,28 @@ def main() -> int:
     k.add_argument("tier", nargs="+")
     k.add_argument("--run", action="store_true")
     k.set_defaults(fn=cmd_clean)
+    cg = sub.add_parser("catalog")
+    cg.add_argument("--json", action="store_true")
+    cg.add_argument("ids", nargs="*")
+    cg.set_defaults(fn=cmd_catalog)
+    mc = sub.add_parser("manual-clean")
+    mc.add_argument("--json", action="store_true")
+    mc.add_argument("--dry-run", action="store_true")
+    mc.add_argument("ids", nargs="+")
+    mc.set_defaults(fn=cmd_manual_clean)
+    vt = sub.add_parser("veto")
+    vt.add_argument("--json", action="store_true")
+    vt.set_defaults(fn=cmd_veto)
+    cf = sub.add_parser("config")
+    cf.add_argument("--json", action="store_true")
+    cf.set_defaults(fn=cmd_config)
+    cs = sub.add_parser("config-set")
+    cs.add_argument("key")
+    cs.add_argument("value")
+    cs.set_defaults(fn=cmd_config_set)
+    qp = sub.add_parser("queue-prune")
+    qp.add_argument("--tmp-only", action="store_true")
+    qp.set_defaults(fn=cmd_queue_prune)
     sub.add_parser("test-notify").set_defaults(fn=cmd_test)
     sub.add_parser("install").set_defaults(fn=cmd_install)
     sub.add_parser("uninstall").set_defaults(fn=cmd_uninstall)

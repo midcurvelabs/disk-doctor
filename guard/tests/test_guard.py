@@ -427,5 +427,564 @@ class ICloudTier(unittest.TestCase):
         self.assertFalse((self.bird / "acct/MMCS").exists())
 
 
+# ---------------------------------------------------------------- one engine (26 Nov 2026): catalog, manual-clean, veto,
+# config, stop-pid, queue-prune. Everything runs in a fake home and a fake temp folder inside BOX; no real path is touched.
+OLD = time.time() - 10 * 86400
+COUNTER = iter(range(1000))
+
+
+def make(path, size=4096, age=None):
+    """A file of `size` bytes (and its folders); age: seconds since it last changed."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(b"x" * size)
+    if age is not None:
+        os.utime(path, (time.time() - age, time.time() - age))
+    return path
+
+
+def age_tree(path, age=10 * 86400):
+    t = time.time() - age
+    for root, dirs, files in os.walk(path, topdown=False):
+        for n in [*files, *dirs, ""]:
+            os.utime(os.path.join(root, n) if n else root, (t, t))
+
+
+def real(p):
+    return os.path.realpath(p)
+
+
+class FakeHome(unittest.TestCase):
+    """A home and a temp folder of their own; lsof, pgrep and the running-app checks are stubs you set."""
+
+    def setUp(self):
+        from unittest import mock
+        import catalog
+        import disk_guard
+        import tiers
+        self.tiers, self.catalog, self.mock = tiers, catalog, mock
+        n = next(COUNTER)
+        self.home, self.tmp = BOX / f"home{n}", BOX / f"faketmp{n}"
+        (self.home / "Documents/rik-code/projects").mkdir(parents=True)
+        self.tmp.mkdir()
+        self.held, self.apps = [("sh", "cwd", "/")], set()       # what lsof says; names of running apps
+        code = self.home / "Documents/rik-code"
+        for x in (mock.patch.object(tiers, "HOME", self.home), mock.patch.object(tiers, "CODE", code),
+                  mock.patch.object(tiers, "ENGINE", code / "projects/video-engine/shorts"),
+                  mock.patch.object(tiers, "user_tmp", lambda: self.tmp),
+                  mock.patch.object(tiers, "open_files", lambda: self.held),
+                  mock.patch.object(tiers, "running", lambda pat: False),
+                  mock.patch.object(tiers, "app_open", lambda name: name in self.apps),
+                  mock.patch.object(tiers, "commands", lambda: ""),
+                  mock.patch.object(catalog.Ctx, "running",
+                                    lambda ctx, needles: next((n for n in needles if n in self.apps), None)),
+                  mock.patch.object(disk_guard, "LOG", BOX / "fake.log")):
+            x.start()
+            self.addCleanup(x.stop)
+        tiers.clear_caches()
+
+    def clean(self, *ids, dry=False):
+        res = self.catalog.manual_clean(list(ids), dry)
+        return {r["id"]: r for r in res["per_category"]}
+
+
+class HardProtections(FakeHome):
+    def test_every_hard_protection_is_refused_by_manual_clean_and_listed_by_veto(self):
+        h = self.home
+        things = {
+            "history": h / ".cache/hyperframes/history/p1/state.json",
+            "history folder": h / ".cache/hyperframes/history",
+            "hyperframes folder": h / "Documents/rik-code/projects/p/.hyperframes/video-state.json",
+            "hyperframes folder itself": h / "Documents/rik-code/projects/p/.hyperframes",
+            "dmg": h / "Downloads/Tool.dmg", "pkg": h / "Downloads/Tool.pkg",
+            "queue history": h / "Library/Logs/render-queue.jsonl", "guard log": h / "Library/Logs/disk-guard.log",
+            "state folder": h / ".local/state/disk-guard/status.json",
+            "state folder itself": h / ".local/state/disk-guard",
+            "env state folder": Path(os.environ["DISK_GUARD_STATE"]),
+            "xcode archives": h / "Library/Developer/Xcode/Archives/App.xcarchive/Info.plist",
+            "xcode archives folder": h / "Library/Developer/Xcode/Archives",
+            "home": h, "documents": h / "Documents", "rik-code": h / "Documents/rik-code",
+            "a folder holding history": h / ".cache/hyperframes", "outside home and temp": BOX / "outside-x/file.txt",
+        }
+        for path in things.values():
+            if not path.exists():
+                make(path)
+        paths = [str(p) for p in things.values()]
+        fake = {"id": "fake", "label": "fake", "group": "g", "risk": 1, "why": "", "regenerates": "", "method": "delete",
+                "one_click": False, "tier": None, "parts": [self.catalog.P(*paths)]}
+        with self.mock.patch.dict(self.catalog.BY_ID, {"fake": fake}):
+            row = self.clean("fake")["fake"]
+        for name, path in things.items():
+            with self.subTest(item=name):
+                self.assertTrue(path.exists(), f"{name} was deleted")
+                self.assertIn(str(path), [s["path"] for s in row["skipped"]], f"{name} not reported as kept")
+        self.assertEqual(row["recovered_bytes"], 0)
+        vetoed = {v["path"]: v["why"] for v in self.catalog.veto(paths)}
+        for name, path in things.items():
+            self.assertIn(str(path), vetoed, f"veto missed {name}")
+
+    def test_the_pipeline_rules_are_in_veto(self):
+        keep = self.home / "Documents/rik-media/RikGPT/shorts/s1"
+        loose = self.home / "Documents/rik-media/RikGPT/shorts/s2"
+        marked = make(keep / "regs/clip.mp4")
+        (keep / ".regression-keep").write_text("")
+        paths = [make(loose / "FINAL.mp4"), make(loose / "person.webm"), marked, make(loose / "edit/take.mov"),
+                 make(self.home / "Documents/rik-media/RikGPT/shorts/s3/final.mp4")]
+        why = {Path(v["path"]).name + "@" + Path(v["path"]).parent.name: v["why"]
+               for v in self.catalog.veto([str(p) for p in paths])}
+        self.assertIn("FINAL.mp4@s2", why)
+        self.assertIn("person.webm@s2", why)
+        self.assertIn(".regression-keep", why["clip.mp4@regs"])
+        self.assertNotIn("take.mov@edit", why)
+        self.assertNotIn("final.mp4@s3", why)
+
+    def test_veto_keeps_what_a_process_has_open_and_everything_when_lsof_says_nothing(self):
+        f = make(self.home / "Documents/rik-media/a.mov")
+        g = make(self.home / "Documents/rik-media/b.mov")
+        self.held = [("ffmpeg", "5", real(f))]
+        self.assertEqual([(Path(v["path"]).name, v["why"]) for v in self.catalog.veto([str(f), str(g)])],
+                         [("a.mov", "ffmpeg has it open")])
+        self.held = None
+        self.assertEqual({v["why"] for v in self.catalog.veto([str(f), str(g)])}, {"could not check open files"})
+
+
+class Categories(FakeHome):
+    def test_the_list_is_the_42_ported_plus_the_two_script_tiers_and_one_click_is_rebuildable_caches_only(self):
+        cats = {c["id"]: c for c in self.catalog.CATEGORIES}
+        self.assertEqual(len(cats), 44)
+        self.assertEqual(len(cats), len(self.catalog.CATEGORIES), "ids must be unique")
+        for cid in ("node-modules", "trash", "codex-archived", "xcode-simulators", "ollama-models", "ml-model-caches",
+                    "old-renders", "delivered-shorts", "claude-vm", "project-build-artifacts"):
+            self.assertFalse(cats[cid]["one_click"], cid)
+        for c in cats.values():
+            if c["risk"] > 1:
+                self.assertFalse(c["one_click"], c["id"])
+        self.assertTrue(all(cats[c]["one_click"] for c in ("npm-cache", "pip-cache", "xcode-derived", "browser-caches")))
+        self.assertEqual((cats["old-renders"]["method"], cats["old-renders"]["risk"]), ("script", 3))
+        self.assertEqual((cats["delivered-shorts"]["method"], cats["delivered-shorts"]["risk"]), ("script", 2))
+        self.assertEqual(cats["node-modules"]["method"], "trash")
+        self.assertEqual(cats["npm-cache"]["method"], "tool")
+        self.assertEqual({c["unattended_tier"] if "unattended_tier" in c else c["tier"] for c in cats.values()
+                          if c["tier"]}, {"packages", "engine", "xcode", "apps", "old-renders", "delivered-shorts"})
+        self.assertFalse(any("Xcode/Archives" in p for c in cats.values() for part in c["parts"]
+                             for p in part.get("paths", ())), "rule 7")
+
+    def test_every_category_built_from_a_tier_entry_names_an_entry_that_exists(self):
+        seen = {}
+        for tier in ("engine", "packages", "xcode", "apps"):
+            seen.update({e["id"]: tier for e in self.tiers.TIERS[tier][2]()})
+        for c in self.catalog.CATEGORIES:
+            for part in c["parts"]:
+                if part["k"] == "entry" and part["tier"] not in self.tiers.SCRIPT_TIERS:
+                    self.assertEqual(seen.get(part["id"]), part["tier"], f"{c['id']} -> {part['id']}")
+
+    def test_unattended_plans_are_unchanged_by_the_entry_ids(self):
+        h, tmp, code = self.home, self.tmp, self.home / "Documents/rik-code"
+        make(code / "projects/video-engine/shorts/video-editor/.bundle-cache/a")
+        old = make(tmp / "remotion-webpack-bundle-1/a", age=3 * 86400)
+        age_tree(old.parent, 3 * 86400)
+        make(tmp / f"hyperframes-extract-cache-{os.getuid()}/x")
+        make(code / "projects/web/.next/a", age=5 * 86400)
+        age_tree(code / "projects/web/.next", 5 * 86400)
+        make(h / "Library/Caches/PalmierPro/ImageVideos/a")
+        make(h / ".npm/_cacache/a")
+        make(h / ".npm/_npx/abc/a", age=5 * 86400)
+        age_tree(h / ".npm/_npx/abc", 5 * 86400)
+        make(h / "Library/pnpm/store/a")
+        make(h / ".cache/uv/a")
+        make(h / ".cargo/registry/cache/a")
+        make(h / "Library/Developer/Xcode/DerivedData/App-1/a")
+        age_tree(h / "Library/Developer/Xcode/DerivedData/App-1", 5 * 86400)
+        make(h / "Library/Caches/Google/a")
+        make(h / "Library/Caches/Dia/a")
+        make(h / ".codex/cache/a")
+        rel = lambda paths: sorted(str(Path(p).relative_to(BOX)) for p in paths)
+        expect = {
+            "engine": [("Remotion bundle caches in video-engine", [f"{h.name}/Documents/rik-code/projects/video-engine/shorts/video-editor/.bundle-cache"], None, "remotion-bundle-cache"),
+                       ("Remotion temp bundles older than 1 day", [f"{tmp.name}/remotion-webpack-bundle-1"], None, "remotion-temp"),
+                       ("HyperFrames frame cache", [f"{tmp.name}/hyperframes-extract-cache-{os.getuid()}"], None, "hf-frame-cache"),
+                       ("Next.js .next build folders untouched 2+ days", [f"{h.name}/Documents/rik-code/projects/web/.next"], None, "next-build"),
+                       ("Palmier ImageVideos + MediaVisualCache", [f"{h.name}/Library/Caches/PalmierPro/ImageVideos"], None, "palmier-cache")],
+            "packages": [("npm download cache (_cacache)", [], None, "npm-cache"),
+                         ("npx installs untouched 2+ days and not running", [f"{h.name}/.npm/_npx/abc"], None, "npx"),
+                         ("pnpm store, unreferenced packages only", [], None, "pnpm-store"),
+                         ("uv cache", [], None, "uv-cache"), ("pip cache", [], None, "pip-cache"),
+                         ("bun cache", [], None, "bun-cache"),
+                         ("cargo registry cache + node-gyp headers", [f"{h.name}/.cargo/registry/cache"], None, "cargo-registry")],
+            "xcode": [("Xcode DerivedData untouched 2+ days", [f"{h.name}/Library/Developer/Xcode/DerivedData/App-1"], None, "xcode-derived")],
+            "apps": [("Chrome web cache (~/Library/Caches/Google)", [f"{h.name}/Library/Caches/Google"], None, "chrome-cache"),
+                     ("Dia web cache", [f"{h.name}/Library/Caches/Dia"], None, "dia-cache"),
+                     ("Codex temp + cache", [f"{h.name}/.codex/cache"], None, "codex-tmp")],
+        }
+        for tier, want in expect.items():
+            with self.subTest(tier=tier):
+                rows = [r for r in self.tiers.plan(tier) if r["id"] != "xcode-tmp-derived" and r["id"] != "rust-target"]
+                got = [(r["label"], rel(r["paths"]), r["skip"], r["id"]) for r in rows]
+                self.assertEqual(got, [(a, sorted(b), c, d) for a, b, c, d in want])
+                for r in rows:
+                    self.assertTrue(r["bytes"] > 0 or r["id"] in ("npm-cache", "pnpm-store", "uv-cache", "pip-cache", "bun-cache")
+                                    or r["measured"] == [], r["label"])
+
+    def test_a_category_with_an_open_file_is_skipped_and_the_rest_goes(self):
+        a, b = make(self.home / "Library/Caches/go-build/x"), make(self.home / "go/pkg/mod/cache/y")
+        self.held = [("go", "5", real(a))]
+        row = self.clean("go-cache")["go-cache"]
+        self.assertTrue(a.exists() and not b.exists(), row)
+        self.assertEqual([(Path(s["path"]).name, s["why"]) for s in row["skipped"]], [("go-build", "go has it open")])
+        make(b)
+        self.held = [("zsh", "cwd", real(b.parent))]                        # a shell standing inside also counts
+        self.assertEqual(self.clean("go-cache")["go-cache"]["skipped"][-1]["why"], "zsh has it open")
+        self.assertTrue(b.exists())
+
+    def test_nothing_is_deleted_when_lsof_tells_nothing(self):
+        a = make(self.home / "Library/Caches/go-build/x")
+        self.held = None
+        row = self.clean("go-cache")["go-cache"]
+        self.assertTrue(a.exists())
+        self.assertEqual(row["error"], "could not check open files")
+        cat = {c["id"]: c for c in self.catalog.scan(["go-cache"])}["go-cache"]
+        self.assertEqual((cat["size_bytes"], cat["blocked"]), (0, "could not check open files"))
+
+    def test_the_owning_app_is_checked_per_entry_not_per_category(self):
+        chrome, dia = make(self.home / "Library/Caches/Google/a"), make(self.home / "Library/Caches/Dia/a")
+        fox = make(self.home / "Library/Caches/Firefox/a")
+        self.apps = {"Google Chrome", "firefox"}
+        row = self.clean("browser-caches")["browser-caches"]
+        self.assertTrue(chrome.exists() and fox.exists() and not dia.exists(), row)
+        self.assertIsNone(row["error"])
+        self.assertEqual(sorted(Path(s["path"]).name for s in row["skipped"]), ["Firefox", "Google"])
+        make(dia)
+        self.apps = {"Google Chrome", "firefox", "Dia"}
+        row = self.clean("browser-caches")["browser-caches"]
+        self.assertTrue(dia.exists())
+        self.assertIn("is open", row["error"])
+        cat = self.catalog.scan(["browser-caches"])[0]
+        self.assertTrue(cat["blocked"] and cat["size_bytes"] == 0)
+
+    def test_trash_method_moves_to_the_trash_and_empty_trash_runs_first(self):
+        mods = make(self.home / "Documents/site/node_modules/pkg/index.js")
+        make(self.home / ".Trash/old-thing.txt")
+        self.assertEqual(self.catalog.BY_ID["node-modules"]["method"], "trash")
+        res = self.catalog.manual_clean(["node-modules", "trash"])
+        self.assertEqual([r["id"] for r in res["per_category"]], ["trash", "node-modules"])
+        self.assertFalse(mods.exists())
+        self.assertFalse((self.home / ".Trash/old-thing.txt").exists(), "the Trash was emptied")
+        self.assertTrue((self.home / ".Trash/node_modules/pkg/index.js").exists(), "this run's move stayed recoverable")
+        self.assertTrue((self.home / ".Trash").is_dir())
+        row = {r["id"]: r for r in res["per_category"]}["node-modules"]
+        self.assertGreater(row["trashed_bytes"], 0)
+        make(self.home / "Documents/other/node_modules/a")                    # a second one must not collide
+        self.clean("node-modules")
+        self.assertTrue((self.home / ".Trash/node_modules 2").exists())
+
+    def test_node_modules_in_use_by_node_stays_and_symlinks_are_never_followed(self):
+        busy = make(self.home / "Documents/rik-code/projects/busy/node_modules/a")
+        free = make(self.home / "Documents/rik-code/projects/free/node_modules/a")
+        outside = make(BOX / f"elsewhere{next(COUNTER)}/node_modules/keep.txt")
+        (self.home / "Documents/link").mkdir()
+        (self.home / "Documents/link/node_modules").symlink_to(outside.parent)
+        self.held = [("node", "cwd", real(busy.parent.parent))]
+        row = self.clean("node-modules")["node-modules"]
+        self.assertTrue(busy.exists() and not free.exists() and outside.exists(), row)
+        self.assertIn("node is running from busy", [s["why"] for s in row["skipped"]])
+
+    def test_user_logs_deletes_old_files_never_the_folder_or_the_two_protected_logs(self):
+        logs = self.home / "Library/Logs"
+        old1, new1 = make(logs / "Adobe/old.log", age=9 * 86400), make(logs / "Adobe/new.log", age=3600)
+        keep = [make(logs / "render-queue.jsonl", age=30 * 86400), make(logs / "disk-guard.log", age=30 * 86400)]
+        diag = make(logs / "DiagnosticReports/crash.ips", age=30 * 86400)
+        row = self.clean("user-logs")["user-logs"]
+        self.assertFalse(old1.exists())
+        self.assertTrue(new1.exists() and all(k.exists() for k in keep) and diag.exists() and logs.is_dir())
+        self.assertGreater(row["recovered_bytes"], 0)
+
+    def test_agent_cli_versions_keeps_the_newest(self):
+        d = self.home / ".local/share/claude/versions"
+        v = [make(d / "1.0.0", age=30 * 86400), make(d / "1.1.0", age=20 * 86400), make(d / "1.2.0", age=1 * 86400)]
+        self.clean("agent-cli-versions")
+        self.assertEqual([p.exists() for p in v], [False, False, True])
+
+    def test_dry_run_deletes_nothing_and_reports_the_size(self):
+        a = make(self.home / "Library/Caches/go-build/x", size=8192)
+        res = self.catalog.manual_clean(["go-cache", "no-such-category"], dry_run=True)
+        self.assertTrue(a.exists())
+        rows = {r["id"]: r for r in res["per_category"]}
+        self.assertGreaterEqual(rows["go-cache"]["recovered_bytes"], 8192)
+        self.assertEqual(rows["no-such-category"]["error"], "unknown category")
+        self.assertEqual(res["recovered_bytes"], rows["go-cache"]["recovered_bytes"])
+
+    def test_catalog_json_has_the_contract_fields(self):
+        make(self.home / "Library/Caches/go-build/x")
+        cat = self.catalog.public(self.catalog.scan(["go-cache"], approved=[])[0])
+        self.assertEqual(sorted(cat), sorted(["id", "label", "group", "risk", "one_click", "method", "why", "regenerates",
+                                              "size_bytes", "paths", "blocked", "skipped", "unattended_tier", "approved"]))
+        json.dumps(cat)
+        self.assertEqual((cat["unattended_tier"], cat["approved"]), (None, False))
+        pk = self.catalog.public(self.catalog.scan(["npm-cache"], approved=["packages"])[0])
+        self.assertEqual((pk["unattended_tier"], pk["approved"]), ("packages", True))
+
+
+class ConfigCommands(unittest.TestCase):
+    def setUp(self):
+        self.cfg = BOX / f"cfg{next(COUNTER)}.json"
+        self.cfg.write_text(json.dumps({**CFG, "swap_limit_gb": 8, "an_unknown_key": [1, 2]}))
+        self.env = {"DISK_GUARD_CONFIG": str(self.cfg), "DISK_GUARD_LOG": str(BOX / "cfg.log")}
+
+    def dg(self, *args, stdin=None):
+        env = {**os.environ, **self.env}
+        r = subprocess.run([sys.executable, "-B", str(GUARD / "disk_guard.py"), *args], capture_output=True, text=True,
+                           env=env, input=stdin, timeout=120)
+        return r, json.loads(r.stdout) if r.stdout.strip().startswith("{") else None
+
+    def test_config_document_shape(self):
+        r, doc = self.dg("config", "--json")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(sorted(doc), ["config", "editable", "stop_kinds", "tiers"])
+        self.assertEqual(doc["config"]["swap_limit_gb"], 8)
+        self.assertEqual([t["id"] for t in doc["tiers"]], ["engine", "packages", "xcode", "apps", "icloud", "old-renders",
+                                                           "delivered-shorts"])
+        self.assertEqual(sorted(doc["tiers"][0]), ["cost", "id", "title"])
+        self.assertEqual([k["id"] for k in doc["stop_kinds"]], ["orphan-headless", "ended-session-servers", "idle-servers"])
+        self.assertEqual(sorted(doc["editable"]), sorted(["swap_limit_gb", "pressure_limit", "threshold_gb", "critical_gb",
+                                                          "heavy_min_free_gb", "session_warn_over", "approved_tiers",
+                                                          "approved_stop_kinds"]))
+        self.assertEqual(doc["editable"]["swap_limit_gb"], {"type": "number", "min": 1, "max": 64, "choices": None})
+        self.assertEqual(doc["editable"]["pressure_limit"]["choices"], [2, 4])
+
+    def test_bad_keys_and_values_exit_2_and_change_nothing(self):
+        before = self.cfg.read_text()
+        for key, value in (("swap_limit_gb", "0"), ("swap_limit_gb", "65"), ("swap_limit_gb", '"8"'), ("swap_limit_gb", "true"),
+                           ("swap_limit_gb", "nope"), ("pressure_limit", "3"), ("session_warn_over", "2.5"),
+                           ("threshold_gb", "4"), ("critical_gb", "101"), ("heavy_min_free_gb", "-1"),
+                           ("approved_tiers", '["engine", "no-such-tier"]'), ("approved_tiers", '"engine"'),
+                           ("approved_stop_kinds", '["everything"]'), ("sandisk", '"/x"'), ("protected_ports", "{}")):
+            with self.subTest(key=key, value=value):
+                r, doc = self.dg("config-set", key, value)
+                self.assertEqual(r.returncode, 2, r.stdout)
+                self.assertIn("error", doc)
+        self.assertEqual(self.cfg.read_text(), before)
+
+    def test_a_good_value_is_written_keeping_every_other_key_and_comes_back_in_config(self):
+        r, doc = self.dg("config-set", "swap_limit_gb", "6")
+        self.assertEqual((r.returncode, doc["config"]["swap_limit_gb"]), (0, 6), r.stdout + r.stderr)
+        r, doc = self.dg("config-set", "approved_tiers", '["engine", "packages", "engine"]')
+        self.assertEqual(doc["config"]["approved_tiers"], ["engine", "packages"])
+        self.assertEqual(self.dg("config-set", "pressure_limit", "2")[1]["config"]["pressure_limit"], 2)
+        self.assertEqual(self.dg("config-set", "session_warn_over", "9")[1]["config"]["session_warn_over"], 9)
+        on_disk = json.loads(self.cfg.read_text())
+        self.assertEqual((on_disk["swap_limit_gb"], on_disk["an_unknown_key"], on_disk["protected_ports"]),
+                         (6, [1, 2], CFG["protected_ports"]))
+        self.assertEqual(self.dg("config", "--json")[1]["config"]["swap_limit_gb"], 6)
+        self.assertIn("config-set swap_limit_gb: 8 -> 6", (BOX / "cfg.log").read_text())
+
+    def test_a_corrupt_config_is_left_alone(self):
+        self.cfg.write_text("{not json")
+        r, doc = self.dg("config-set", "swap_limit_gb", "6")
+        self.assertEqual(r.returncode, 1)
+        self.assertEqual(self.cfg.read_text(), "{not json")
+
+    def test_a_changed_swap_limit_flips_can_start(self):
+        extra = {"DISK_GUARD_CONFIG": str(self.cfg)}
+        self.assertEqual(run("can-start", "heavy", extra=extra).returncode, 0)             # fake swap 5 GB, limit 8
+        self.assertEqual(self.dg("config-set", "swap_limit_gb", "3")[0].returncode, 0)
+        r = run("can-start", "heavy", extra=extra)
+        self.assertEqual(r.returncode, 75, r.stdout)
+        self.assertIn("swap 5.0 GB (limit 3)", r.stdout)
+        self.dg("config-set", "swap_limit_gb", "12")
+        self.assertEqual(run("can-start", "heavy", extra=extra).returncode, 0)
+
+    def test_veto_from_the_command_line(self):
+        keep = make(BOX / "veto-cli/FINAL.mp4")
+        free = make(BOX / "veto-cli/take.mov")
+        r, doc = self.dg("veto", "--json", stdin=f"{keep}\n{free}\n\n")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual([v["path"] for v in doc["vetoed"]], [str(keep)])
+        self.assertEqual(sorted(doc["vetoed"][0]), ["path", "why"])
+
+
+class StopPid(unittest.TestCase):
+    """stop-pid against a dummy web server this test starts. Nothing else is ever signalled."""
+
+    def setUp(self):
+        self.dummy = subprocess.Popen([sys.executable, "-m", "http.server", "0", "--bind", "127.0.0.1"], cwd=BOX,
+                                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        for _ in range(60):
+            self.ports = machine.ports()[0].get(self.dummy.pid)
+            if self.ports:
+                break
+            time.sleep(0.1)
+
+    def tearDown(self):
+        if self.dummy.poll() is None:
+            self.dummy.kill()
+        self.dummy.wait()
+
+    def rows(self, cfg):
+        procs = machine.processes()
+        machine.classify(procs)
+        rows, _ = machine.candidates(procs, machine.sessions(procs, 30), cfg, {})
+        return [r for r in rows if self.dummy.pid in r["pids"]]
+
+    def test_refuses_an_unknown_pid_and_a_pid_that_is_not_a_tree_root(self):
+        rows = self.rows(CFG)
+        for pid in (2 ** 22 + 12345, os.getpid(), 1):
+            self.assertEqual(guard.stop_pid(pid, CFG, rows, log=lambda _m: None)["stopped"], 0)
+            self.assertIn("not a dev server", guard.stop_pid(pid, CFG, rows, log=lambda _m: None)["refused"])
+        self.assertIsNone(self.dummy.poll())
+
+    def test_refuses_a_protected_port_even_from_a_stale_row(self):
+        cfg = {**CFG, "protected_ports": {str(min(self.ports)): "test studio"}}
+        res = guard.stop_pid(self.dummy.pid, cfg, self.rows(cfg), log=lambda _m: None)
+        self.assertEqual(res["stopped"], 0)
+        self.assertIn("protected", res["refused"])
+        stale = [{**r, "protected": None} for r in self.rows(cfg)]           # the snapshot was taken before the port was added
+        res = guard.stop_pid(self.dummy.pid, cfg, stale, log=lambda _m: None)
+        self.assertEqual((res["stopped"], res["refused"]), (0, "it is on a protected port"))
+        self.assertIsNone(self.dummy.poll())
+
+    def test_refuses_a_tree_something_is_connected_to(self):
+        import socket
+        rows = self.rows(CFG)
+        with socket.create_connection(("127.0.0.1", min(self.ports)), timeout=5):
+            conns = machine.ports()[1]
+            self.assertTrue(machine.used_from_outside(set(rows[0]["pids"]), sorted(self.ports), conns))
+            res = guard.stop_pid(self.dummy.pid, CFG, [{**rows[0], "connected": False}], log=lambda _m: None)
+        self.assertEqual((res["stopped"], res["refused"]), (0, "something is connected to it now"))
+        self.assertIsNone(self.dummy.poll())
+
+    def test_stops_the_dummy_without_an_approved_kind(self):
+        self.assertEqual(CFG["approved_stop_kinds"], [])
+        res = guard.stop_pid(self.dummy.pid, CFG, self.rows(CFG), log=lambda _m: None)
+        self.assertEqual((res["stopped"], res["refused"]), (1, None))
+        self.assertIsNotNone(self.dummy.wait(timeout=10))
+
+    def test_the_command_answers_in_json_for_an_unknown_pid(self):
+        r = run("stop-pid", str(2 ** 22 + 777), "--json", extra={"DISK_GUARD_LOG": str(BOX / "stop.log")})
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        doc = json.loads(r.stdout)
+        self.assertEqual((doc["stopped"], sorted(doc)), (0, ["refused", "stopped"]))
+        self.assertIn("not a dev server", doc["refused"])
+
+
+class StateAdditions(unittest.TestCase):
+    def test_status_json_carries_stop_first_and_a_verdict_and_can_stop_on_every_background_row(self):
+        import argparse
+        import contextlib
+        import io
+        from unittest import mock
+
+        import disk_guard
+        state = BOX / "g3-state"
+        with mock.patch.object(disk_guard, "STATE", state), mock.patch.dict(os.environ, QUIET), \
+                contextlib.redirect_stdout(io.StringIO()):
+            disk_guard.cmd_line(argparse.Namespace(cached=False))
+        doc = json.loads((state / "status.json").read_text())
+        self.assertIsInstance(doc["stop_first"], str)
+        self.assertTrue(doc["stop_first"])
+        for row in doc["mem"]["background"]:
+            self.assertIsInstance(row["verdict"], str)
+            self.assertEqual(row["can_stop"], not row["protected"] and not row["connected"])
+        self.assertEqual(len((state / "status").read_text().strip().splitlines()), 1)
+        self.assertIs(guard.verdict, machine.verdict)
+
+    def test_verdict_text_is_the_one_orphans_prints(self):
+        row = {"pid": 7, "protected": "Rik's Studio", "connected": False, "kind": None, "quiet_h": 1.0}
+        self.assertEqual(machine.verdict(row, set()), "PROTECTED, never stopped (Rik's Studio)")
+        row.update(protected=None, connected=True)
+        self.assertEqual(machine.verdict(row, set()), "in use: something is connected to it")
+        row.update(connected=False)
+        self.assertIn("left alone", machine.verdict(row, set()))
+
+
+class QueuePrune(unittest.TestCase):
+    """render_queue.sh's prune_work and sweep_tmp, now `disk_guard.py queue-prune`, in a prune root and a TMPDIR of their own."""
+
+    def setUp(self):
+        n = next(COUNTER)
+        self.root, self.tmp = BOX / f"qp-root{n}", BOX / f"qp-tmp{n}"
+        self.root.mkdir()
+        self.tmp.mkdir()
+
+    def prune(self, *args, **env):
+        e = {**os.environ, "RENDER_QUEUE_PRUNE_ROOT": str(self.root), "TMPDIR": str(self.tmp) + "/",
+             "DISK_GUARD_LOG": str(BOX / "qp.log"), **env}
+        return subprocess.run([sys.executable, "-B", str(GUARD / "disk_guard.py"), "queue-prune", *args],
+                              capture_output=True, text=True, env=e, timeout=180)
+
+    def folder(self, path, age=3 * 86400, files=2):
+        for i in range(files):
+            make(Path(path) / f"f{i}.bin", size=100_000)
+        age_tree(path, age)
+        return Path(path)
+
+    def test_removes_old_work_folders_keeps_fresh_open_symlinked_and_prints_the_queues_lines(self):
+        stale, stale2 = self.folder(self.root / "s1/work"), self.folder(self.root / "s2/_work")
+        fresh = self.folder(self.root / "s3/work", age=3600)
+        mixed = self.folder(self.root / "s4/work")
+        make(mixed / "new.bin")                                                    # one file changed an hour ago: in flight
+        busy = self.folder(self.root / "s5/work")
+        target = self.folder(BOX / f"qp-linked{next(COUNTER)}")
+        (self.root / "s6").mkdir()
+        (self.root / "s6/work").symlink_to(target)
+        self.folder(self.root / "s7/work", files=0)                                # empty: nothing changed, pruned
+        self.folder(self.root / "s8/other-name")
+        with (busy / "f0.bin").open("rb"):                                          # an open file inside
+            r = self.prune()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual([p.exists() for p in (stale, stale2, fresh, mixed, busy, target, self.root / "s7/work")],
+                         [False, False, True, True, True, True, False], r.stderr)
+        self.assertTrue((self.root / "s8/other-name").exists())
+        lines = r.stderr.strip().splitlines()
+        self.assertIn(f"render_queue: pruned stale cache {stale} (" , "\n".join(lines))
+        import re
+        self.assertTrue(any(re.fullmatch(rf"render_queue: pruned stale cache {re.escape(str(stale))} \([0-9.]+[BKMG]\)", l)
+                            for l in lines), lines)
+        self.assertTrue(any(l.startswith(f"render_queue: left {busy} alone, ") and "has it open" in l for l in lines), lines)
+
+    def test_sweeps_old_plates_spec_folders_from_tmpdir_and_says_how_many(self):
+        old1, old2 = self.folder(self.tmp / "plates-spec-1"), self.folder(self.tmp / "plates-spec-2")
+        young = self.folder(self.tmp / "plates-spec-3", age=600)
+        other = self.folder(self.tmp / "some-other-folder")
+        r = self.prune("--tmp-only")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual([p.exists() for p in (old1, old2, young, other)], [False, False, True, True])
+        self.assertEqual(r.stderr.strip(), "render_queue: swept 2 stale engine temp folders from $TMPDIR")
+        self.assertEqual(self.prune("--tmp-only").stderr, "")
+
+    def test_tmp_only_leaves_work_folders_alone_and_the_full_run_does_both(self):
+        work = self.folder(self.root / "s1/work")
+        plates = self.folder(self.tmp / "plates-spec-9")
+        self.prune("--tmp-only")
+        self.assertTrue(work.exists() and not plates.exists())
+        make(plates / "a")
+        age_tree(plates)
+        r = self.prune()
+        self.assertFalse(work.exists() or plates.exists(), r.stderr)
+
+    def test_the_hours_come_from_the_environment(self):
+        work = self.folder(self.root / "s1/work", age=2 * 3600)
+        self.prune()
+        self.assertTrue(work.exists())
+        self.prune(RENDER_QUEUE_PRUNE_HOURS="1")
+        self.assertFalse(work.exists())
+
+    def test_nothing_outside_the_root_is_touched_and_a_missing_root_is_fine(self):
+        outside = self.folder(BOX / f"qp-outside{next(COUNTER)}/work")
+        r = self.prune(RENDER_QUEUE_PRUNE_ROOT=str(self.root / "does-not-exist"))
+        self.assertEqual((r.returncode, r.stderr), (0, ""))
+        self.assertTrue(outside.exists())
+        (self.root / "s1").symlink_to(outside.parent)                                # an item that is a link out of the root
+        r = self.prune()
+        self.assertTrue(outside.exists(), r.stderr)
+
+    def test_a_protected_folder_inside_the_root_is_never_removed(self):
+        work = self.folder(self.root / "s1/work")
+        make(work / ".hyperframes/video-state.json")
+        age_tree(work)
+        r = self.prune()
+        self.assertTrue(work.exists(), r.stderr)
+        self.assertIn(".hyperframes", r.stderr)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=1)

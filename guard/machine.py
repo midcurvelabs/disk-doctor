@@ -389,6 +389,34 @@ STOP_KINDS = {
 }
 
 
+def stop_row(row: dict, cfg: dict, log=print, tag: str = "stop") -> tuple[int, str | None]:
+    """SIGTERM every process of one candidate tree, after the re-checks every stop goes through: the pid must still be
+    the same program, the tree must not sit on a protected port and nothing may be connected to it now. Returns
+    (processes asked to quit, why it was left alone or None). Never force-kills."""
+    fresh = processes()          # the pid must still be the same program before any signal
+    classify(fresh)
+    listen, conns = ports()
+    tree_ports = sorted({n for pid in row["pids"] for n in listen.get(pid, ())})
+    if any(str(n) in cfg["protected_ports"] for n in tree_ports):
+        log(f"{tag}: left {row['label']} alone, it is on a protected port")
+        return 0, "it is on a protected port"
+    if used_from_outside(set(row["pids"]), tree_ports, conns):
+        log(f"{tag}: left {row['label']} alone, something is connected to it now")
+        return 0, "something is connected to it now"
+    stopped = 0
+    for pid in row["pids"]:
+        p = fresh.get(pid)
+        if not p or p["group"] != row["group"] or pid == os.getpid():
+            continue
+        try:
+            os.kill(pid, signal.SIGTERM)
+            stopped += 1
+        except (ProcessLookupError, PermissionError) as err:
+            log(f"{tag}: pid {pid}: {err}")
+    log(f"{tag}: asked {row['label']} ({row['where']}, {row['mem_gb']} GB) to quit")
+    return stopped, None
+
+
 def stop(rows: list[dict], kind: str, cfg: dict, log=print) -> int:
     """SIGTERM every process of the candidates of one approved kind. Never force-kills, never touches a protected
     tree, a Claude session or a render."""
@@ -398,26 +426,7 @@ def stop(rows: list[dict], kind: str, cfg: dict, log=print) -> int:
     for row in rows:
         if row["kind"] != kind or row["protected"]:
             continue
-        fresh = processes()          # the pid must still be the same program before any signal
-        classify(fresh)
-        listen, conns = ports()
-        tree_ports = sorted({n for pid in row["pids"] for n in listen.get(pid, ())})
-        if any(str(n) in cfg["protected_ports"] for n in tree_ports):
-            log(f"stop {kind}: left {row['label']} alone, it is on a protected port")
-            continue
-        if used_from_outside(set(row["pids"]), tree_ports, conns):
-            log(f"stop {kind}: left {row['label']} alone, something is connected to it now")
-            continue
-        for pid in row["pids"]:
-            p = fresh.get(pid)
-            if not p or p["group"] != row["group"] or pid == os.getpid():
-                continue
-            try:
-                os.kill(pid, signal.SIGTERM)
-                stopped += 1
-            except (ProcessLookupError, PermissionError) as err:
-                log(f"stop {kind}: pid {pid}: {err}")
-        log(f"stop {kind}: asked {row['label']} ({row['where']}, {row['mem_gb']} GB) to quit")
+        stopped += stop_row(row, cfg, log, f"stop {kind}")[0]
     return stopped
 
 
@@ -443,6 +452,19 @@ def unused(rows: list[dict]) -> list[dict]:
     that is hours old and has hardly used the CPU in its whole life. Advice only; stop() uses the kinds alone."""
     return [c for c in rows if not c["protected"] and not c["connected"]
             and (c["kind"] or (c["group"] == "server" and c["lifetime_cpu_pct"] < 0.2 and c["age_h"] >= 2))]
+
+
+def verdict(c: dict, spare: set[int]) -> str:
+    """One line on what the guard thinks of a background tree (guard.py orphans prints it; status.json carries it)."""
+    if c["protected"]:
+        return f"PROTECTED, never stopped ({c['protected']})"
+    if c["connected"]:
+        return "in use: something is connected to it"
+    if c["kind"]:
+        return f"would stop under '{c['kind']}'"
+    if c["pid"] in spare:
+        return f"looks unused, not proven yet (the guard has seen it quiet {c['quiet_h']} h)"
+    return f"left alone (quiet {c['quiet_h']} h as seen by the guard)"
 
 
 def stop_first(snap: dict) -> str:

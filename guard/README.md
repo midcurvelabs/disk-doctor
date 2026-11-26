@@ -81,7 +81,29 @@ Merge either into the existing `hooks` in the settings file. Do not replace the 
 
 ## One cleaner
 
-`cleaner-rule.md` is the proposed rule. Not installed. These also delete or watch on their own today: the render queue's disk check (old `work` folders and engine temp folders, when under 10 GB free), Disk Doctor.app's 20 GB watcher, and `storage-cleanup/tier1.sh` when someone runs it.
+`cleaner-rule.md` is the proposed rule. Not installed. **Since 26 Nov 2026 this guard is the only thing that watches or deletes on its own.** Disk Doctor.app no longer runs a watcher, sends notifications or keeps a threshold of its own: it is a window onto this guard (next section). `storage-cleanup/tier1.sh` is a stub that prints where the guard is and exits 0; the old script is kept beside it as `tier1.sh.retired-2026-11-26`, not executable. The render queue's disk check (old `work` folders and engine temp folders) is `disk_guard.py queue-prune`, so its delete rules live here too.
+
+## The app is the guard's window
+
+Disk Doctor.app holds no list of paths and no threshold. It asks this folder to scan, to clean and to stop things, so every clean goes through the same protections as the unattended tiers. Every command below prints one JSON document on stdout with `--json`; a failure prints `{"error": "..."}` and exits non-zero (2 for a bad key or value, 1 otherwise). Run them with the temp state and config variables (`DISK_GUARD_STATE`, `DISK_GUARD_CONFIG`, `DISK_GUARD_LOG`) when testing, or they touch the live state.
+
+| Command | Does |
+|---|---|
+| `disk_guard.py catalog --json [ID...]` | Scan the one list, `catalog.py` (42 categories ported from the app, plus `old-renders` and `delivered-shorts`). Per category: `id, label, group, risk, one_click, method, why, regenerates, size_bytes, paths, blocked, skipped [{path, why}], unattended_tier, approved`. `size_bytes` is what would go now, after skips; `blocked` is set when the whole category is held. A full scan takes 15 to 30 s on a loaded Mac, mostly the two script categories (about 15 s): scan those ids separately to show the rest first. |
+| `disk_guard.py manual-clean --json [--dry-run] ID...` | Rik's button: one run, no approval needed, and it never adds a tier to `approved_tiers`. Returns `{dry_run, recovered_bytes, per_category: [{id, recovered_bytes, error, skipped, trashed_bytes}]}`. A real run appends one line to `<state>/manual.jsonl` and one to the log. |
+| `disk_guard.py veto --json` | Paths on stdin, one per line. `{"vetoed": [{path, why}]}`: the hard protections, open files, and the Pipeline rules (a file named `FINAL.mp4` or `person.webm`; anything under a folder that holds a `.regression-keep` marker). |
+| `disk_guard.py config --json` | The effective config, the tiers, the stop kinds and what is editable (`{type, min, max, choices}` per key). |
+| `disk_guard.py config-set KEY JSON_VALUE` | Validate, then write one key of `config.json` (atomic, every other key kept, logged). Editable: `swap_limit_gb` 1 to 64, `pressure_limit` 2 or 4, `threshold_gb` 5 to 400, `critical_gb` 1 to 100, `heavy_min_free_gb` 0 to 100, `session_warn_over` 1 to 50 (whole), `approved_tiers`, `approved_stop_kinds`. Prints `config --json`. |
+| `guard.py stop-pid PID --json` | Stop one background tree (dev server, Studio, headless browser) by its root pid, SIGTERM only, through the same re-checks as `stop`: a pid that is not such a tree, a protected port, or a tree something is connected to is refused. `{"stopped": n, "refused": text or null}`; a refusal still exits 0. Needs no `approved_stop_kinds` entry. |
+| `disk_guard.py queue-prune [--tmp-only]` | For `render_queue.sh`: `work` and `_work` folders one level under `RENDER_QUEUE_PRUNE_ROOT` with no file changed in `RENDER_QUEUE_PRUNE_HOURS` (24), and `plates-spec-*` in `$TMPDIR` untouched for `RENDER_QUEUE_TMP_HOURS` (24); prints the queue's own lines on stderr, plus `render_queue: left <dir> alone, <why>` for one it keeps. Deletes only inside the resolved prune root and `$TMPDIR`; a symlinked `work` folder is never touched. |
+
+`status.json` also carries `stop_first` (the text a refusal says) and, on each row of `mem.background`, `verdict` (the line `guard.py orphans` prints) and `can_stop` (false when protected or connected). The one-line `status` file is unchanged.
+
+**What one-click covers.** Only categories with `one_click: true`: rebuildable caches of risk 1 whose owning app is not open. Never `node_modules`, the Trash, Codex archives and logs, other logs, opencode snapshots, partial downloads, anything of risk 2 or 3 (iOS simulators, model weights, app data) or the two script categories. Methods: `delete` (removed), `trash` (moved into `~/.Trash`, never `rm`; used for `node_modules`, build output and every category of risk 2 or 3), `tool` (the tool's own clean command: npm, pnpm, uv, pip, bun), `script` (`prune_renders.sh`, `deliver_cleanup.py`, whose dry-run paths are judged first). When "Empty Trash" is in the same run it runs first, so what that run moves to the Trash stays recoverable.
+
+**Hard protections, for every category, tier, manual clean, veto and queue prune.** Never deleted, and never a parent of one: `~/.cache/hyperframes/history`; any folder named `.hyperframes`; `.dmg` and `.pkg` files in `~/Downloads`; `~/Library/Logs/render-queue.jsonl` and `~/Library/Logs/disk-guard.log`; the guard's state folder; `~/Library/Developer/Xcode/Archives` (in no category); `$HOME`, `~/Documents` and `rik-code` themselves; anything outside `$HOME` and the user temp folder. Also skipped, with the reason shown: a path with an open file or a working directory inside it (one `lsof` per run; if `lsof` says nothing, nothing is deleted), `node_modules` and build folders while a Node, Bun or Next process works in the project, and an app cache while its app is open (checked per entry: Chrome open does not hold the Dia cache). Symlinks are never followed. `user-logs` deletes only files not modified for 7 days; `agent-cli-versions` keeps the newest version.
+
+**`manual-clean` and `stop-pid` are Rik's buttons. Agents never call them.** An agent that needs space reads `status`, and tells Rik; the unattended tiers stay the only automatic cleaning.
 
 ## Cleanup tiers
 
@@ -89,7 +111,7 @@ Merge either into the existing `hooks` in the settings file. Do not replace the 
 
 `icloud` clears iCloud Drive's download cache (`~/Library/Caches/CloudKit/com.apple.bird/<account>/Assets` and `MMCS`), which bird never trims: it held 30 GB on 26 Nov while iCloud Drive kept 54 MB of real files on the Mac. It runs only when `brctl status` says every container is caught up (nothing waiting to upload) and the cache is over 2 GB. It stops bird first (`killall bird`; launchd starts it again). Files download again when opened. To go back to notify only, set `approved_tiers` to `[]` in `config.json`.
 
-A delete target is left alone when a process has it open or works inside it. A `.next` folder is also left alone when Node is running from its project (a running `next-server` does not show the project path in its name).
+A delete target is left alone when a process has it open or works inside it, and every delete goes through the hard protections below (`tiers.refusal`). A `.next` folder is also left alone when Node is running from its project (a running `next-server` does not show the project path in its name).
 
 The "is the app open" checks match process names, so they can err on the side of keeping. A shell command that mentions Palmier counts as Palmier being open for that run.
 
