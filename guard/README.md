@@ -101,9 +101,23 @@ Disk Doctor.app holds no list of paths and no threshold. It asks this folder to 
 
 **What one-click covers.** Only categories with `one_click: true`: rebuildable caches of risk 1 whose owning app is not open. Never `node_modules`, the Trash, Codex archives and logs, other logs, opencode snapshots, partial downloads, anything of risk 2 or 3 (iOS simulators, model weights, app data) or the two script categories. Methods: `delete` (removed), `trash` (moved into `~/.Trash`, never `rm`; used for `node_modules`, build output and every category of risk 2 or 3), `tool` (the tool's own clean command: npm, pnpm, uv, pip, bun), `script` (`prune_renders.sh`, `deliver_cleanup.py`, whose dry-run paths are judged first). When "Empty Trash" is in the same run it runs first, so what that run moves to the Trash stays recoverable.
 
-**Hard protections, for every category, tier, manual clean, veto and queue prune.** Never deleted, and never a parent of one: `~/.cache/hyperframes/history`; any folder named `.hyperframes`; `.dmg` and `.pkg` files in `~/Downloads`; `~/Library/Logs/render-queue.jsonl` and `~/Library/Logs/disk-guard.log`; the guard's state folder; `~/Library/Developer/Xcode/Archives` (in no category); `$HOME`, `~/Documents` and `rik-code` themselves; anything outside `$HOME` and the user temp folder. Also skipped, with the reason shown: a path with an open file or a working directory inside it (one `lsof` per run; if `lsof` says nothing, nothing is deleted), `node_modules` and build folders while a Node, Bun or Next process works in the project, and an app cache while its app is open (checked per entry: Chrome open does not hold the Dia cache). Symlinks are never followed. `user-logs` deletes only files not modified for 7 days; `agent-cli-versions` keeps the newest version.
+**Hard protections, for every category, tier, manual clean, veto and queue prune.** Never deleted, and never a parent of one: `~/.cache/hyperframes/history`; any folder named `.hyperframes`; `.dmg` and `.pkg` files in `~/Downloads`; `~/Library/Logs/render-queue.jsonl` and `~/Library/Logs/disk-guard.log`; the guard's state folder; `~/Library/Developer/Xcode/Archives` (in no category); `$HOME`, `~/Documents` and `rik-code` themselves; anything outside `$HOME` and the user temp folder (`veto` also allows `/private/tmp`, where the Pipeline tab clears Rik's own render temp folders). Also skipped, with the reason shown: a path with an open file or a working directory inside it (one `lsof` per run; if `lsof` says nothing, nothing is deleted), `node_modules` and build folders while a Node, Bun or Next process works in the project, and an app cache while its app is open (checked per entry: Chrome open does not hold the Dia cache). Symlinks are never followed. `user-logs` deletes only files not modified for 7 days; `agent-cli-versions` keeps the newest version.
 
 **`manual-clean` and `stop-pid` are Rik's buttons. Agents never call them.** An agent that needs space reads `status`, and tells Rik; the unattended tiers stay the only automatic cleaning.
+
+## How this is updated
+
+- **The guard (everything in `guard/`) runs straight from this folder.** A change to `guard/*.py`, to the cleanup list in `catalog.py`, to a protection or to `config.json` is live at the next check (within 2 minutes), the next hook call and the next render queue call. There is no install step. Only a change to `com.rik.disk-guard.plist` needs `disk_guard.py install` again.
+- **The app picks up guard changes by itself.** New categories, changed protections and changed limits show at its next scan or refresh, because it asks the guard every time and holds no list of its own.
+- **The app's own code (`src/`, `src-tauri/`) needs a rebuild and a reinstall.** One command:
+
+```bash
+bash ~/Documents/rik-code/projects/disk-doctor/install-app.sh
+```
+
+It asks the guard first, runs the Rust tests, builds the release app, quits the running Disk Doctor, moves the old copy to the Trash and opens the new one. `--when-queue-empty` waits for the render queue first; `--build-only` leaves `/Applications` alone.
+
+- **Other pieces that changed with this merge:** `clip-desk/render_queue.sh` calls `queue-prune` (live as soon as the file is saved; running jobs keep the copy they started with), and `storage-cleanup/tier1.sh` is a stub.
 
 ## Cleanup tiers
 

@@ -2,7 +2,9 @@
 
 > CleanMyMac for the vibe coding era.
 
-A macOS menubar app that audits and cleans the caches generic Mac cleaners miss — Claude Code agent VMs, opencode session snapshots, `node_modules` across many projects, Ollama models, Electron app partitions, Xcode artifacts, and the usual suspects.
+> Since 26 Nov 2026 this build is the window of the machine guard in `guard/`: the guard owns the cleanup catalog, the limits and every protection, and runs the only background watcher. The app scans and cleans through it and edits its config. See [`guard/README.md`](guard/README.md) and the [design doc](docs/2026-11-26-one-engine-design.md).
+
+A macOS menubar app that audits and cleans the caches generic Mac cleaners miss, Claude Code agent VMs, opencode session snapshots, `node_modules` across many projects, Ollama models, Electron app partitions, Xcode artifacts, and the usual suspects.
 
 Built in a day as Ship Season 01, Day 6. See the field-notes presentation: [when-claude-got-weak.html](https://github.com/midcurvelabs/disk-doctor#story).
 
@@ -21,11 +23,13 @@ Built in a day as Ship Season 01, Day 6. See the field-notes presentation: [when
 | **DevOps & containers** | Docker buildx, Terraform, Bazel, SonarLint, Playwright / Puppeteer browser binaries, Homebrew downloads |
 | **System** | user logs, crash/diagnostic reports, incomplete downloads, saved application state, Trash |
 
-The full catalog lives in [`src-tauri/src/catalog.rs`](src-tauri/src/catalog.rs) — one struct literal per category. Adding a new one is a one-line PR.
+The full catalog lives in `guard/catalog.py`, one entry per category. Adding a new one is one entry there.
 
 Catalog path knowledge informed by the [Mole](https://github.com/tw93/Mole) project (MIT).
 
 ## Install
+
+On Rik's Mac: `bash install-app.sh` rebuilds the app and replaces the copy in `/Applications` (see "How this is updated" in [`guard/README.md`](guard/README.md)). The guard itself needs no install after a change.
 
 Download the latest `.dmg` from [Releases](../../releases).
 
@@ -43,17 +47,19 @@ Requires Node 20+, Rust 1.78+, pnpm, macOS 13+.
 
 ## How it works
 
-- **Read-only by default.** Disk Doctor lists what it finds; nothing leaves your machine without your click.
-- **Tiered cleanup.** Tier 1 are pure caches that regenerate. Tier 2 are larger artifacts that rebuild on next use. Tier 3 are user-judgment calls.
-- **Refuses to clean while apps are open.** Trying to wipe Descript's partitions while Descript runs? Refused.
+- **Read-only by default.** Disk Doctor lists what it finds; nothing leaves your machine without your click. Only the guard runs unattended, and only the groups you approve in the Memory tab.
+- **Risk levels.** Risk 1 is pure caches that regenerate. Risk 2 is larger artifacts that rebuild on next use. Risk 3 is user-judgment calls. The one-click button covers only rebuildable caches the guard marks one-click.
+- **Refuses to clean what is in use.** An open app, a file in use or a project with a running Node process is skipped, with the reason shown on the row. Protected paths are never deleted.
+- **Memory tab.** Swap, pressure, memory per group, live Claude sessions and background processes from the guard, with its limits and approvals.
 - **History on disk.** Every cleanup writes a line to `~/Library/Application Support/disk-doctor/history.json`.
 
 ## NON-Goals
 
 - Windows / Linux.
-- Anything outside `$HOME` — no `/Library`, no `/private/var`, no system caches.
-- Browser user-data dirs (history, bookmarks, logins) — caches only.
+- Anything outside `$HOME`, no `/Library`, no `/private/var`, no system caches.
+- Browser user-data dirs (history, bookmarks, logins), caches only.
 - Login Items / Launch Agent management.
+- Notifications. The app sends none; the guard does.
 
 ## License
 
@@ -63,4 +69,4 @@ MIT. See [LICENSE](./LICENSE).
 
 Built in a day after a 73% full disk plus 90 MCP servers crashed Claude Code mid-task. The diagnosis and cleanup story is in the Ship Season presentation. The app is the lesson productised.
 
-— Rik · 2026
+,  Rik · 2026

@@ -1,11 +1,8 @@
-mod catalog;
-mod clean;
 mod commands;
 mod disk;
+pub mod guard;
 mod history;
-mod memory;
 pub mod pipeline;
-mod scanner;
 
 use std::time::Duration;
 use tauri::{
@@ -14,10 +11,28 @@ use tauri::{
     Emitter, Manager,
 };
 
-fn format_free_label(free_bytes: u64, threshold_gb: u64) -> String {
-    let gb = free_bytes as f64 / 1_073_741_824.0;
-    let mark = if gb < threshold_gb as f64 { " !" } else { "" };
-    format!("{gb:.0} GB{mark}")
+/// The state file counts as stale after this many seconds.
+const STALE_AFTER_S: u64 = 600;
+
+/// Tray title from the guard's `status.json` value: free GB rounded, then ` !` when low,
+/// ` ×` when heavy jobs are being refused, ` ?` when the state is stale or missing.
+/// With no state, `fallback_gb` (from `df`) gives the number.
+fn tray_title(status: Option<&serde_json::Value>, fallback_gb: f64) -> String {
+    let Some(s) = status else {
+        return format!("{fallback_gb:.0} GB ?");
+    };
+    let gb = s.get("free_gb").and_then(|v| v.as_f64()).unwrap_or(fallback_gb);
+    let mut title = format!("{gb:.0} GB");
+    if s.get("low").and_then(|v| v.as_bool()).unwrap_or(false) {
+        title.push_str(" !");
+    }
+    if s.get("blockers").and_then(|v| v.as_array()).map_or(false, |b| !b.is_empty()) {
+        title.push_str(" \u{00d7}");
+    }
+    if s.get("age_s").and_then(|v| v.as_u64()).unwrap_or(u64::MAX) > STALE_AFTER_S {
+        title.push_str(" ?");
+    }
+    title
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -25,18 +40,19 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_dialog::init())
-        .plugin(tauri_plugin_notification::init())
         .invoke_handler(tauri::generate_handler![
             commands::disk_status,
-            commands::memory_pressure,
-            commands::top_processes,
+            commands::guard_status,
+            commands::guard_refresh,
+            commands::guard_config,
+            commands::guard_set_config,
+            commands::guard_stop,
             commands::scan_all,
             commands::scan_one,
             commands::clean,
             commands::history,
             commands::open_in_finder,
             commands::open_activity_monitor,
-            commands::quit_process,
             commands::pipeline_scan,
             commands::pipeline_run,
             commands::pipeline_set_threshold,
@@ -51,7 +67,7 @@ pub fn run() {
             let quit_item = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
             let menu = Menu::with_items(app, &[&show_item, &scan_item, &sep, &quit_item])?;
 
-            // Tray icon — uses the default app icon for v1; custom icon is P1.
+            // Tray icon, uses the default app icon for v1; custom icon is P1.
             let icon = tauri::include_image!("icons/icon.png");
 
             let tray = TrayIconBuilder::with_id("main-tray")
@@ -98,41 +114,26 @@ pub fn run() {
                 })
                 .build(app)?;
 
-            // Tray title shows free GB (with "!" under the threshold). Every 10
-            // minutes under the threshold, check the Pipeline rules and notify
-            // (at most once per `notify_every_hours`) when leftovers are ready.
+            // Tray updater: every 30 s read the guard's state file. Free GB, ` !` when low,
+            // ` ×` when heavy jobs are refused, ` ?` when the file is over 10 minutes old or
+            // missing (then the number comes from `df`). The app raises no alerts and
+            // runs no clean on its own; the guard is the only background watcher.
             let tray_handle = tray.clone();
-            let app_handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
-                use tauri_plugin_notification::NotificationExt;
-                let mut last_check = std::time::Instant::now() - Duration::from_secs(3600);
-                let mut last_notify: Option<std::time::Instant> = None;
                 loop {
-                    let status = disk::status();
-                    let cfg = pipeline::load_config().ok();
-                    let threshold = cfg.as_ref().map(|c| c.threshold_gb).unwrap_or(30);
-                    let _ = tray_handle.set_title(Some(format_free_label(status.free_bytes, threshold)));
-
-                    let low = status.free_bytes < threshold * 1_073_741_824;
-                    let every = Duration::from_secs(3600 * cfg.as_ref().map(|c| c.notify_every_hours).unwrap_or(6).max(1));
-                    let quiet = last_notify.map_or(true, |t| t.elapsed() >= every);
-                    if low && quiet && last_check.elapsed() >= Duration::from_secs(600) {
-                        last_check = std::time::Instant::now();
-                        let ready = tokio::task::spawn_blocking(pipeline::ready_bytes).await.unwrap_or(0);
-                        let gb = |b: u64| b as f64 / 1_073_741_824.0;
-                        let body = if ready >= 1_073_741_824 {
-                            format!("{:.0} GB free. {:.1} GB of pipeline leftovers are ready to clean.", gb(status.free_bytes), gb(ready))
-                        } else {
-                            format!("{:.0} GB free, under your {} GB line. No pipeline leftovers are ready yet.", gb(status.free_bytes), threshold)
-                        };
-                        let _ = app_handle.notification().builder().title("Disk Doctor: space is low").body(body).show();
-                        last_notify = Some(std::time::Instant::now());
-                    }
-                    tokio::time::sleep(Duration::from_secs(60)).await;
+                    let status = guard::read_status().ok();
+                    let title = tokio::task::spawn_blocking(move || {
+                        let fallback = disk::df_free_bytes().map(|b| b as f64 / 1_073_741_824.0).unwrap_or(0.0);
+                        tray_title(status.as_ref(), fallback)
+                    })
+                    .await
+                    .unwrap_or_else(|_| "…".to_string());
+                    let _ = tray_handle.set_title(Some(title));
+                    tokio::time::sleep(Duration::from_secs(30)).await;
                 }
             });
 
-            // Hide the dock icon on macOS — we live in the menubar.
+            // Hide the dock icon on macOS, we live in the menubar.
             #[cfg(target_os = "macos")]
             {
                 let _ = app.set_activation_policy(tauri::ActivationPolicy::Accessory);
@@ -142,11 +143,28 @@ pub fn run() {
         })
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                // Don't quit — just hide the popover.
+                // Don't quit, just hide the popover.
                 let _ = window.hide();
                 api.prevent_close();
             }
         })
         .run(tauri::generate_context!())
         .expect("error while running disk-doctor");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn tray_title_marks() {
+        let ok = json!({"free_gb": 64.7, "low": false, "blockers": [], "age_s": 20});
+        assert_eq!(tray_title(Some(&ok), 0.0), "65 GB");
+        let low = json!({"free_gb": 18.2, "low": true, "blockers": ["swap 9 GB over 8"], "age_s": 20});
+        assert_eq!(tray_title(Some(&low), 0.0), "18 GB ! \u{00d7}");
+        let stale = json!({"free_gb": 40.0, "low": false, "blockers": [], "age_s": 700});
+        assert_eq!(tray_title(Some(&stale), 0.0), "40 GB ?");
+        assert_eq!(tray_title(None, 33.4), "33 GB ?");
+    }
 }

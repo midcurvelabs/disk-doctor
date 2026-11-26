@@ -1,361 +1,304 @@
-import { useEffect, useRef, useState } from "react";
-import { Activity, X, Info } from "lucide-react";
+import { useEffect, useState } from "react";
+import { Activity, AlertCircle, RefreshCw } from "lucide-react";
 import { useApp } from "@/store";
-import { api, ProcessRow, MemPressure, Safety } from "@/lib/api";
-import { formatBytes } from "@/lib/utils";
+import { api, GuardBackground, GuardGroupId, GuardSession, GuardStatus } from "@/lib/api";
+import { LimitsPanel } from "@/components/Limits";
 
-export function MemoryView() {
-  const mem = useApp((s) => s.mem);
-  const [procs, setProcs] = useState<ProcessRow[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [showExplainer, setShowExplainer] = useState(false);
+/** Names from the guard's machine.GROUPS. */
+const GROUP_NAMES: Record<GuardGroupId, string> = {
+  claude: "Claude sessions and their tool servers",
+  "claude-app": "Claude desktop app",
+  server: "dev and Studio servers",
+  headless: "headless browsers",
+  render: "renders, ffmpeg and builds",
+  browser: "web browsers",
+  other: "everything else",
+};
 
-  useEffect(() => {
-    let alive = true;
-    const tick = async () => {
-      try {
-        const list = await api.topProcesses(15);
-        if (alive) {
-          setProcs(list);
-          setLoading(false);
-        }
-      } catch {
-        if (alive) setLoading(false);
-      }
-    };
-    tick();
-    const t = setInterval(tick, 3000);
-    return () => {
-      alive = false;
-      clearInterval(t);
-    };
-  }, []);
+const gb = (n: number | undefined) => (n === undefined ? "n/a" : n.toFixed(1));
 
+function clock(at: string): string {
+  const d = new Date(at);
+  if (Number.isNaN(d.getTime())) return at.slice(11, 16);
+  return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hour12: false });
+}
+
+function span(h: number): string {
+  if (h < 1) return `${Math.max(1, Math.round(h * 60))} min`;
+  if (h < 48) return `${h.toFixed(1)} h`;
+  return `${Math.round(h / 24)} d`;
+}
+
+function Heading({ title, sub }: { title: string; sub?: string }) {
   return (
-    <div className="flex h-full flex-col">
-      <PressureBlock mem={mem} onInfo={() => setShowExplainer((v) => !v)} />
-
-      {showExplainer && (
-        <div className="mx-3 mb-2 rounded-lg bg-surface px-3 py-2.5 text-[11.5px] leading-relaxed text-fg-2">
-          macOS uses all available RAM as a cache by design. The number that
-          matters is{" "}
-          <span className="text-fg">memory pressure</span>, not "% used."
-          Pressure is{" "}
-          <span className="text-green">green</span> when there's plenty of
-          reclaimable memory, <span className="text-orange">amber</span> when
-          apps start competing, <span className="text-red">red</span> when the
-          kernel starts killing processes.
-        </div>
-      )}
-
-      <Callout mem={mem} />
-
-      <div className="flex items-end justify-between border-t border-line px-4 pb-1.5 pt-3">
-        <div>
-          <div className="text-[12px] font-medium text-fg">Top apps by RAM</div>
-          <div className="text-[11px] text-fg-3">
-            Grouped by app · hover the <Info size={9} className="inline -mt-0.5" /> for what's safe to quit
-          </div>
-        </div>
-        <button
-          onClick={() => api.openActivityMonitor()}
-          className="flex items-center gap-1.5 text-[11.5px] text-blue hover:text-blue-2"
-        >
-          <Activity size={11} />
-          Open Activity Monitor
-        </button>
-      </div>
-
-      <div className="flex-1 overflow-y-auto px-3 pb-3">
-        {loading ? (
-          <div className="px-4 py-6 text-[12px] text-fg-3">Reading…</div>
-        ) : (
-          <div className="card">
-            {procs.map((p, i) => (
-              <ProcRow
-                key={`${p.name}-${i}`}
-                p={p}
-                totalBytes={mem?.total_bytes ?? 1}
-              />
-            ))}
-          </div>
-        )}
-      </div>
+    <div className="px-4 pb-1.5 pt-4">
+      <div className="text-[12px] font-medium text-fg">{title}</div>
+      {sub && <div className="text-[11px] text-fg-3">{sub}</div>}
     </div>
   );
 }
 
-function PressureBlock({
-  mem,
-  onInfo,
-}: {
-  mem: MemPressure | null;
-  onInfo: () => void;
-}) {
-  if (!mem) {
-    return (
-      <section className="px-4 pt-3 pb-3">
-        <div className="h-2 w-full animate-pulse rounded-full bg-surface" />
-      </section>
-    );
-  }
-  const used = mem.app_bytes + mem.wired_bytes + mem.compressed_bytes;
-  const usedPct = (used / Math.max(mem.total_bytes, 1)) * 100;
+function Tile({ label, value, sub }: { label: string; value: string; sub?: string }) {
   return (
-    <section className="px-4 pt-3 pb-3">
-      <div className="mb-2 flex items-baseline justify-between">
-        <div className="flex items-center gap-1.5">
-          <span className={`block size-1.5 rounded-full ${dotBg(mem.state)}`} />
-          <span className="text-[12.5px] font-medium text-fg">
-            Memory pressure:{" "}
-            <span className={dotText(mem.state)}>{mem.state}</span>
-          </span>
-          <button
-            onClick={onInfo}
-            className="ml-1 text-fg-3 hover:text-fg-2"
-            title="What does this mean?"
-          >
-            <Info size={11} />
-          </button>
-        </div>
-        <span className="tabular text-[11px] text-fg-2">
-          {formatBytes(mem.available_bytes)} available
-        </span>
-      </div>
+    <div className="rounded-lg bg-surface px-3 py-2">
+      <div className="text-[10px] uppercase tracking-wide text-fg-3">{label}</div>
+      <div className="tabular text-[15px] font-medium text-fg">{value}</div>
+      {sub && <div className="tabular text-[10.5px] text-fg-3">{sub}</div>}
+    </div>
+  );
+}
 
-      <div className="relative flex h-1.5 w-full overflow-hidden rounded-full bg-surface">
-        <Seg pct={(mem.app_bytes / mem.total_bytes) * 100} className="bg-blue" />
-        <Seg
-          pct={(mem.wired_bytes / mem.total_bytes) * 100}
-          className="bg-purple"
-        />
-        <Seg
-          pct={(mem.compressed_bytes / mem.total_bytes) * 100}
-          className="bg-orange"
-        />
-        <Seg
-          pct={(mem.cached_files_bytes / mem.total_bytes) * 100}
-          className="bg-fg-3 opacity-30"
-        />
-      </div>
-
-      <div className="mt-3 grid grid-cols-2 gap-2">
-        <Pill color="blue" label="App memory" value={formatBytes(mem.app_bytes)} />
-        <Pill color="purple" label="Wired" value={formatBytes(mem.wired_bytes)} />
-        <Pill
-          color="orange"
-          label="Compressed"
-          value={formatBytes(mem.compressed_bytes)}
-        />
-        <Pill
-          color="mute"
-          label="Cached files"
-          value={formatBytes(mem.cached_files_bytes)}
-        />
-      </div>
-
-      {mem.swap_used_bytes > 0 && (
-        <div className="mt-2.5 flex items-center justify-between rounded-lg bg-surface px-3 py-2 text-[11.5px]">
-          <span className="text-fg-2">Swap in use</span>
-          <span className="tabular text-fg">
-            {formatBytes(mem.swap_used_bytes)}
-          </span>
-        </div>
-      )}
-
-      <div className="mt-1.5 flex items-center justify-between text-[10.5px] text-fg-3">
-        <span>{Math.round(usedPct)}% in use</span>
-        <span>Total {formatBytes(mem.total_bytes)}</span>
-      </div>
+function Summary({ g }: { g: GuardStatus }) {
+  const m = g.mem;
+  return (
+    <section className="grid grid-cols-2 gap-2 px-4 pt-1">
+      <Tile label="Swap used" value={`${gb(m.swap_used_gb)} of ${gb(g.swap_limit_gb)} GB`} sub="limit set below" />
+      <Tile label="Memory pressure" value={m.pressure_name} sub={`level ${m.pressure}`} />
+      <Tile label="Free memory" value={`${m.free_pct}%`} />
+      <Tile label="RAM" value={`${gb(m.ram_gb)} GB`} />
     </section>
   );
 }
 
-function Callout({ mem }: { mem: MemPressure | null }) {
-  if (!mem) return null;
-  if (mem.state === "green") return null;
-  const isAmber = mem.state === "amber";
+function Groups({ g }: { g: GuardStatus }) {
+  const groups = g.mem.groups;
+  if (!groups) return null;
+  const rows = (Object.keys(GROUP_NAMES) as GuardGroupId[])
+    .filter((id) => groups[id])
+    .map((id) => ({ id, ...groups[id] }))
+    .sort((a, b) => b.mem_gb - a.mem_gb);
   return (
-    <div
-      className={`mx-3 mb-2 rounded-lg px-3 py-2.5 text-[12px] leading-snug ${
-        isAmber ? "bg-orange/10 text-orange" : "bg-red/10 text-red"
-      }`}
-    >
-      <div className={`font-medium ${isAmber ? "text-orange" : "text-red"}`}>
-        {isAmber
-          ? "Memory is getting tight."
-          : "Memory is critically pressured."}
+    <>
+      <Heading title="Memory per group" sub="Footprint is what the group costs. In RAM is what is resident now." />
+      <div className="card mx-3">
+        <div className="grid grid-cols-[1fr_62px_62px_44px] gap-2 px-3.5 pb-1 pt-2 text-[10px] uppercase tracking-wide text-fg-3">
+          <span>Group</span>
+          <span className="text-right">Footprint</span>
+          <span className="text-right">In RAM</span>
+          <span className="text-right">Procs</span>
+        </div>
+        {rows.map((r) => (
+          <div key={r.id} className="row grid-cols-[1fr_62px_62px_44px] gap-2 text-[12px]">
+            <span className="min-w-0 truncate text-fg" title={GROUP_NAMES[r.id]}>
+              {GROUP_NAMES[r.id]}
+            </span>
+            <span className="tabular text-right font-mono text-fg">{gb(r.mem_gb)} GB</span>
+            <span className="tabular text-right font-mono text-fg-2">{gb(r.rss_gb)} GB</span>
+            <span className="tabular text-right font-mono text-fg-2">{r.count}</span>
+          </div>
+        ))}
       </div>
-      <div className={isAmber ? "text-orange/80" : "text-red/80"}>
-        Hover the <Info size={10} className="inline -mt-0.5" /> on each row to
-        see what it is and whether it's safe to quit.
-      </div>
-    </div>
+    </>
   );
 }
 
-const SAFETY_META: Record<
-  Safety,
-  { label: string; dot: string; text: string }
-> = {
-  Safe: { label: "Safe to quit", dot: "bg-green", text: "text-green" },
-  Risky: { label: "Be careful", dot: "bg-orange", text: "text-orange" },
-  DoNotKill: { label: "Do not quit", dot: "bg-red", text: "text-red" },
-};
-
-function ProcRow({
-  p,
-  totalBytes,
-}: {
-  p: ProcessRow;
-  totalBytes: number;
-}) {
-  const pct = (p.rss_bytes / totalBytes) * 100;
-  const refreshMemory = useApp((s) => s.refreshMemory);
-  const blocked = p.safety === "DoNotKill";
+function Apps({ g }: { g: GuardStatus }) {
+  const apps = g.mem.apps ?? [];
+  if (apps.length === 0) return null;
   return (
-    <div className="row grid-cols-[1fr_72px_44px_18px_18px] gap-2 py-1.5">
+    <>
+      <Heading title="Biggest other apps" sub="Apps outside the groups above." />
+      <div className="card mx-3">
+        {apps.map((a) => (
+          <div key={a.app} className="row grid-cols-[1fr_64px] gap-2 text-[12px]">
+            <span className="truncate text-fg">{a.app}</span>
+            <span className="tabular text-right font-mono text-fg">{gb(a.mem_gb)} GB</span>
+          </div>
+        ))}
+      </div>
+    </>
+  );
+}
+
+function sessionState(s: GuardSession): { label: string; cls: string } {
+  if (s.busy_render) return { label: "busy with a render", cls: "text-blue" };
+  if (s.idle) return { label: "IDLE", cls: "text-orange" };
+  return { label: "active", cls: "text-green" };
+}
+
+function Sessions({ g }: { g: GuardStatus }) {
+  const list = g.mem.sessions;
+  if (!list) return null;
+  return (
+    <>
+      <Heading title={`Live Claude sessions (${list.length})`} sub="Longest quiet first. Archive a finished session in Claude." />
+      <div className="card mx-3">
+        {list.length === 0 && <div className="px-3.5 py-2 text-[11.5px] text-fg-3">None running.</div>}
+        {list.map((s) => {
+          const st = sessionState(s);
+          return (
+            <div key={s.id} className="row grid-cols-[1fr_auto] gap-x-3 gap-y-0.5">
+              <div className="min-w-0 truncate text-[12px] text-fg" title={s.title}>
+                {s.title || s.id}
+              </div>
+              <div className="tabular text-right font-mono text-[12px] text-fg">{gb(s.mem_gb)} GB</div>
+              <div className="tabular text-[11px] text-fg-3">quiet {s.idle_min} min</div>
+              <div className={`text-right text-[11px] font-medium ${st.cls}`}>{st.label}</div>
+            </div>
+          );
+        })}
+      </div>
+    </>
+  );
+}
+
+function BackgroundRow({ p, onDone }: { p: GuardBackground; onDone: () => void }) {
+  const [confirming, setConfirming] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [msg, setMsg] = useState<{ text: string; bad: boolean } | null>(null);
+  const canStop = p.can_stop === true;
+
+  const stop = async () => {
+    setBusy(true);
+    setMsg(null);
+    try {
+      const r = await api.guardStop(p.pid);
+      if (r.refused) setMsg({ text: r.refused, bad: true });
+      else setMsg({ text: `Stopped ${r.stopped} process${r.stopped === 1 ? "" : "es"}.`, bad: false });
+      onDone();
+    } catch (e) {
+      setMsg({ text: String(e), bad: true });
+    } finally {
+      setBusy(false);
+      setConfirming(false);
+    }
+  };
+
+  return (
+    <div className="row grid-cols-[1fr_auto] gap-x-3 gap-y-0.5">
       <div className="min-w-0">
-        <div className="flex items-center gap-1.5">
-          <span className="truncate text-[12.5px] text-fg">{p.name}</span>
-          {p.process_count > 1 && (
-            <span className="shrink-0 rounded-full bg-surface-2 px-1.5 py-px font-mono text-[10px] text-fg-2">
-              ×{p.process_count}
-            </span>
+        <div className="truncate text-[12px] text-fg" title={p.label}>
+          {p.label}
+          {p.ports.length > 0 && (
+            <span className="tabular ml-1.5 font-mono text-[11px] text-fg-2">{p.ports.map((x) => `:${x}`).join(" ")}</span>
           )}
         </div>
-        <div className="font-mono text-[10.5px] text-fg-3">
-          {p.is_app_bundle ? "app" : "process"} · pid {p.pid}
-        </div>
-      </div>
-      <div className="tabular text-right font-mono text-[12px] text-fg">
-        {formatBytes(p.rss_bytes)}
-      </div>
-      <div className="tabular text-right font-mono text-[11px] text-fg-2">
-        {pct.toFixed(1)}%
-      </div>
-      <InfoBadge safety={p.safety} reason={p.safety_reason} name={p.name} />
-      <button
-        onClick={async () => {
-          if (blocked) return;
-          if (confirm(`Quit “${p.name}”?`)) {
-            await api.quitProcess(p.name, p.is_app_bundle);
-            setTimeout(refreshMemory, 600);
-          }
-        }}
-        disabled={blocked}
-        className={`ml-auto ${
-          blocked
-            ? "cursor-default text-fg-3 opacity-30"
-            : "text-fg-3 hover:text-red"
-        }`}
-        title={blocked ? "System process — can't quit" : `Quit ${p.name}`}
-      >
-        <X size={12} />
-      </button>
-    </div>
-  );
-}
-
-function InfoBadge({
-  safety,
-  reason,
-  name,
-}: {
-  safety: Safety;
-  reason: string;
-  name: string;
-}) {
-  const [open, setOpen] = useState(false);
-  const closeTimer = useRef<number | null>(null);
-  const meta = SAFETY_META[safety];
-
-  const openNow = () => {
-    if (closeTimer.current) {
-      clearTimeout(closeTimer.current);
-      closeTimer.current = null;
-    }
-    setOpen(true);
-  };
-  const closeSoon = () => {
-    if (closeTimer.current) clearTimeout(closeTimer.current);
-    closeTimer.current = window.setTimeout(() => setOpen(false), 120);
-  };
-
-  return (
-    <div
-      className="relative flex items-center justify-center"
-      onMouseEnter={openNow}
-      onMouseLeave={closeSoon}
-    >
-      <span className={`block size-1.5 rounded-full ${meta.dot}`} />
-      {open && (
-        <div className="pointer-events-none absolute right-full top-1/2 z-50 mr-2 w-[260px] -translate-y-1/2 rounded-lg border border-line-strong bg-bg-2 px-3 py-2.5 shadow-[0_8px_30px_rgba(0,0,0,0.5)]">
-          <div className="mb-1 flex items-center justify-between">
-            <span className="text-[12px] font-semibold text-fg">{name}</span>
-            <span
-              className={`flex items-center gap-1 text-[10.5px] uppercase tracking-wide ${meta.text}`}
-            >
-              <span className={`block size-1.5 rounded-full ${meta.dot}`} />
-              {meta.label}
-            </span>
+        {p.where && (
+          <div className="truncate text-[11px] text-fg-3" title={p.where}>
+            {p.where}
           </div>
-          <div className="text-[11.5px] leading-snug text-fg-2">{reason}</div>
-        </div>
-      )}
-    </div>
-  );
-}
-
-function Seg({ pct, className }: { pct: number; className: string }) {
-  if (pct <= 0) return null;
-  return (
-    <div
-      style={{ width: `${Math.max(pct, 0.5)}%` }}
-      className={`h-full ${className}`}
-    />
-  );
-}
-
-function Pill({
-  color,
-  label,
-  value,
-}: {
-  color: "blue" | "purple" | "orange" | "mute";
-  label: string;
-  value: string;
-}) {
-  const dot =
-    color === "blue"
-      ? "bg-blue"
-      : color === "purple"
-        ? "bg-purple"
-        : color === "orange"
-          ? "bg-orange"
-          : "bg-fg-3 opacity-50";
-  return (
-    <div className="flex items-center gap-2 rounded-lg bg-surface px-3 py-1.5">
-      <span className={`block size-1.5 rounded-full ${dot}`} />
-      <div className="flex flex-1 items-baseline justify-between gap-2">
-        <span className="text-[11px] text-fg-2">{label}</span>
-        <span className="tabular text-[12px] font-medium text-fg">{value}</span>
+        )}
+      </div>
+      <div className="tabular text-right font-mono text-[12px] text-fg">{gb(p.mem_gb)} GB</div>
+      <div className="tabular col-span-2 text-[11px] text-fg-3">
+        {span(p.age_h)} old · {p.processes} process{p.processes === 1 ? "" : "es"} · owner: {p.owner}
+      </div>
+      {p.verdict && <div className="col-span-2 text-[11px] text-fg-2">{p.verdict}</div>}
+      <div className="col-span-2 mt-1 flex flex-wrap items-center gap-2">
+        {confirming ? (
+          <>
+            <span className="text-[11px] text-fg-2">Stop this one tree?</span>
+            <button
+              onClick={stop}
+              disabled={busy}
+              className="rounded-md bg-red px-2.5 py-0.5 text-[11.5px] font-medium text-white hover:opacity-90 disabled:opacity-50"
+            >
+              {busy ? "Stopping…" : "Stop"}
+            </button>
+            <button
+              onClick={() => setConfirming(false)}
+              disabled={busy}
+              className="rounded-md px-2 py-0.5 text-[11.5px] text-fg-2 hover:bg-surface-2"
+            >
+              Cancel
+            </button>
+          </>
+        ) : (
+          <button
+            onClick={() => setConfirming(true)}
+            disabled={!canStop}
+            title={canStop ? "Stop this process tree (SIGTERM)" : (p.verdict ?? "The guard does not allow stopping this one")}
+            className="rounded-md bg-surface-2 px-2.5 py-0.5 text-[11.5px] font-medium text-fg hover:bg-line-strong disabled:cursor-not-allowed disabled:opacity-40"
+          >
+            Stop
+          </button>
+        )}
+        {msg && <span className={`min-w-0 text-[11px] ${msg.bad ? "text-orange" : "text-green"}`}>{msg.text}</span>}
       </div>
     </div>
   );
 }
 
-function dotBg(state: string) {
-  return state === "red"
-    ? "bg-red"
-    : state === "amber"
-      ? "bg-orange"
-      : "bg-green";
+function Background({ g, onDone }: { g: GuardStatus; onDone: () => void }) {
+  const list = g.mem.background;
+  if (!list) return null;
+  return (
+    <>
+      <Heading title={`Background processes (${list.length})`} sub="Dev servers, Studios and headless browsers. You stop one tree at a time." />
+      <div className="card mx-3">
+        {list.length === 0 && <div className="px-3.5 py-2 text-[11.5px] text-fg-3">None running.</div>}
+        {list.map((p) => (
+          <BackgroundRow key={p.pid} p={p} onDone={onDone} />
+        ))}
+      </div>
+    </>
+  );
 }
-function dotText(state: string) {
-  return state === "red"
-    ? "text-red"
-    : state === "amber"
-      ? "text-orange"
-      : "text-green";
+
+export function MemoryView() {
+  const guard = useApp((s) => s.guard);
+  const error = useApp((s) => s.guardError);
+  const busy = useApp((s) => s.guardBusy);
+  const refreshGuard = useApp((s) => s.refreshGuard);
+
+  // Read the state file every 10 s while this tab is open.
+  useEffect(() => {
+    refreshGuard();
+    const t = setInterval(() => refreshGuard(), 10_000);
+    return () => clearInterval(t);
+  }, [refreshGuard]);
+
+  const stale = guard !== null && guard.age_s > 600;
+
+  return (
+    <div className="flex h-full flex-col">
+      <div className="flex shrink-0 items-center justify-between border-b border-line px-4 py-1.5 text-[11px] text-fg-3">
+        <span className="tabular">
+          {guard ? `as of ${clock(guard.at)}` : "no guard state yet"}
+          {stale && <span className="ml-1.5 text-orange">(old, the guard may be stopped)</span>}
+        </span>
+        <span className="inline-flex items-center gap-2">
+          <button
+            onClick={() => api.openActivityMonitor()}
+            className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-fg-2 hover:bg-surface hover:text-fg"
+            title="Open Activity Monitor"
+          >
+            <Activity size={11} />
+            Activity Monitor
+          </button>
+          <button
+            onClick={() => refreshGuard(true)}
+            disabled={busy}
+            className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 font-medium text-blue hover:bg-surface hover:text-blue-2 disabled:opacity-50"
+          >
+            <RefreshCw size={11} className={busy ? "animate-spin" : ""} />
+            Refresh
+          </button>
+        </span>
+      </div>
+
+      <div className="flex-1 overflow-y-auto pb-4">
+        {error && (
+          <div className="mx-4 mt-3 flex items-start gap-1.5 rounded-md bg-surface p-2.5 text-[11.5px] text-orange">
+            <AlertCircle size={12} className="mt-px shrink-0" />
+            <span className="min-w-0 break-words">{error}</span>
+          </div>
+        )}
+        {guard ? (
+          <>
+            <div className="pt-3">
+              <Summary g={guard} />
+            </div>
+            <Groups g={guard} />
+            <Apps g={guard} />
+            <Sessions g={guard} />
+            <Background g={guard} onDone={() => refreshGuard(true)} />
+          </>
+        ) : (
+          !error && <div className="px-4 py-6 text-[12px] text-fg-3">Reading the guard…</div>
+        )}
+        <LimitsPanel />
+      </div>
+    </div>
+  );
 }

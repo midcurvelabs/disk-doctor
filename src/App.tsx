@@ -3,25 +3,26 @@ import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { useApp } from "@/store";
 import { Toolbar } from "@/components/Toolbar";
+import { RefusalLine } from "@/components/RefusalLine";
 import { DiskView } from "@/components/DiskView";
 import { MemoryView } from "@/components/MemoryView";
 import { PipelineView } from "@/components/PipelineView";
 
 export default function App() {
   const refreshStatus = useApp((s) => s.refreshStatus);
-  const refreshMemory = useApp((s) => s.refreshMemory);
+  const refreshGuard = useApp((s) => s.refreshGuard);
   const tab = useApp((s) => s.tab);
 
   useEffect(() => {
     refreshStatus();
-    refreshMemory();
+    refreshGuard();
     const t1 = setInterval(refreshStatus, 30_000);
-    const t2 = setInterval(refreshMemory, 3_000);
+    const t2 = setInterval(() => refreshGuard(), 30_000);
     return () => {
       clearInterval(t1);
       clearInterval(t2);
     };
-  }, [refreshStatus, refreshMemory]);
+  }, [refreshStatus, refreshGuard]);
 
   // The window is only hidden when closed, so state lives on. When it comes
   // back: refresh the disk numbers at once, and rescan the cache list if it
@@ -34,7 +35,7 @@ export default function App() {
         if (!focused) return;
         const s = useApp.getState();
         s.refreshStatus();
-        s.refreshMemory();
+        s.refreshGuard();
         if (
           s.tab === "disk" &&
           s.phase === "results" &&
@@ -55,6 +56,7 @@ export default function App() {
   return (
     <div className="flex h-screen w-screen flex-col bg-bg text-fg">
       <Toolbar />
+      <RefusalLine />
       <main className="flex-1 overflow-hidden">
         {tab === "disk" ? <DiskView /> : tab === "pipeline" ? <PipelineView /> : <MemoryView />}
       </main>

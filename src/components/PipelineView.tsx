@@ -152,7 +152,9 @@ function DoneView() {
   const back = useApp((s) => s.pipeBack);
   const emptyTrash = useApp((s) => s.pipeEmptyTrash);
   if (!r) return null;
-  const errors = r.rules.flatMap((x) => x.errors);
+  const all = r.rules.flatMap((x) => x.errors);
+  const kept = all.filter((e) => e.startsWith("kept by the guard"));
+  const errors = all.filter((e) => !e.startsWith("kept by the guard"));
   const already = r.rules.reduce((s, x) => s + x.already_backed_bytes, 0);
   return (
     <div className="flex h-full flex-col">
@@ -175,9 +177,20 @@ function DoneView() {
           The space comes back when the Trash is emptied (
           <span className="tabular">{formatBytes(r.trash_bytes_after)}</span> in it now).
         </div>
+        {kept.length > 0 && (
+          <div className="mt-4 rounded-md bg-surface p-2.5 text-[11px] text-fg-2">
+            <div className="mb-1 font-medium text-fg">Kept {kept.length} file(s) the guard protects:</div>
+            {kept.slice(0, 8).map((e) => (
+              <div key={e} className="truncate" title={e}>
+                {e}
+              </div>
+            ))}
+            {kept.length > 8 && <div>and {kept.length - 8} more</div>}
+          </div>
+        )}
         {errors.length > 0 && (
           <div className="mt-4 rounded-md bg-surface p-2.5 text-[11px] text-orange">
-            <div className="mb-1 font-medium">Kept {errors.length} file(s):</div>
+            <div className="mb-1 font-medium">Could not move {errors.length} file(s):</div>
             {errors.slice(0, 8).map((e) => (
               <div key={e} className="truncate" title={e}>
                 {e}
@@ -214,7 +227,8 @@ export function PipelineView() {
   const run = useApp((s) => s.pipeRun);
   const emptyTrash = useApp((s) => s.pipeEmptyTrash);
   const setProgress = useApp((s) => s.pipeSetProgress);
-  const refreshStatus = useApp((s) => s.refreshStatus);
+  const guard = useApp((s) => s.guard);
+  const setThreshold = useApp((s) => s.pipeSetThreshold);
 
   useEffect(() => {
     if (phase === "idle") scan();
@@ -232,6 +246,8 @@ export function PipelineView() {
   const selectedTotal = selectedRules.reduce((s, r) => s + r.ready_bytes, 0);
   const offloads = selectedRules.some((r) => r.action === "offload");
   const mounted = !!pipe?.backup.mounted;
+  const threshold = guard?.threshold_gb ?? pipe?.threshold_gb ?? 25;
+  const thresholdChoices = [...new Set([15, 20, 25, 30, 40, 50, 75, 100, threshold])].sort((a, b) => a - b);
 
   return (
     <div className="flex h-full flex-col">
@@ -244,18 +260,14 @@ export function PipelineView() {
             : "Backup drive not connected"}
         </span>
         <span className="inline-flex items-center gap-2">
-          <label className="inline-flex items-center gap-1" title="Warn me when free space drops below this">
-            Warn under
+          <label className="inline-flex items-center gap-1" title="The guard's low-space line. The guard warns and cleans by itself under this.">
+            Low line
             <select
-              value={pipe?.threshold_gb ?? 30}
-              onChange={async (e) => {
-                await api.pipelineSetThreshold(Number(e.target.value));
-                await refreshStatus();
-                scan();
-              }}
-              className="rounded bg-surface px-1 py-0.5 text-fg"
+              value={threshold}
+              onChange={(e) => setThreshold(Number(e.target.value))}
+              className="tabular rounded bg-surface px-1 py-0.5 text-fg"
             >
-              {[15, 20, 30, 40, 50, 75, 100].map((n) => (
+              {thresholdChoices.map((n) => (
                 <option key={n} value={n}>
                   {n} GB
                 </option>

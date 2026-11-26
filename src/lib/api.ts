@@ -7,42 +7,33 @@ export type DiskStatus = {
   free_percent: number;
 };
 
-/** Activity-Monitor-style memory breakdown. All bytes. */
-export type MemPressure = {
-  state: "green" | "amber" | "red";
-  total_bytes: number;
-  app_bytes: number;
-  wired_bytes: number;
-  compressed_bytes: number;
-  cached_files_bytes: number;
-  available_bytes: number;
-  swap_used_bytes: number;
-  swap_total_bytes: number;
-};
+/** 1 safe, 2 confirm first, 3 your call. ("Tier" now only means an unattended group in the guard.) */
+export type Risk = 1 | 2 | 3;
 
-export type Safety = "Safe" | "Risky" | "DoNotKill";
+/** Same scale for the Pipeline rules. */
+export type Tier = Risk;
 
-export type ProcessRow = {
-  pid: number;
-  name: string;
-  rss_bytes: number;
-  process_count: number;
-  safety: Safety;
-  safety_reason: string;
-  is_app_bundle: boolean;
-};
+export type Skipped = { path: string; why: string };
 
-export type Tier = 1 | 2 | 3;
-
+/** One cleanup category from the guard's catalog (`disk_guard.py catalog --json`). */
 export type CategoryResult = {
   id: string;
   label: string;
-  tier: Tier;
-  size_bytes: number;
-  paths: string[];
+  group: string;
+  risk: Risk;
+  one_click: boolean;
+  method: "delete" | "trash" | "tool" | "script";
   why: string;
   regenerates: string;
-  running_app_block: string | null;
+  size_bytes: number;
+  paths: string[];
+  /** Set when the whole category is held (owning app open, script refused). */
+  blocked: string | null;
+  skipped: Skipped[];
+  /** The guard's unattended group this category belongs to, if any. */
+  unattended_tier: string | null;
+  /** True when that group is in `approved_tiers` (the guard cleans it by itself). */
+  approved: boolean;
 };
 
 export type CleanRecord = {
@@ -52,9 +43,116 @@ export type CleanRecord = {
 };
 
 export type CleanResult = {
+  dry_run: boolean;
   recovered_bytes: number;
-  per_category: { id: string; recovered_bytes: number; error?: string }[];
+  per_category: {
+    id: string;
+    recovered_bytes: number;
+    error: string | null;
+    skipped: Skipped[];
+  }[];
 };
+
+export type GuardGroupId =
+  | "claude"
+  | "claude-app"
+  | "server"
+  | "headless"
+  | "render"
+  | "browser"
+  | "other";
+
+export type GuardSession = {
+  pid: number;
+  id: string;
+  title: string;
+  archived: boolean;
+  idle_min: number;
+  idle: boolean;
+  busy_render: boolean;
+  mem_gb: number;
+};
+
+export type GuardBackground = {
+  pid: number;
+  group: GuardGroupId;
+  label: string;
+  where: string;
+  ports: number[];
+  processes: number;
+  mem_gb: number;
+  rss_gb: number;
+  age_h: number;
+  connected: boolean;
+  owner: string;
+  owner_state: string;
+  protected: string | null;
+  kind: string | null;
+  /** The guard's one-line judgement (what `guard.py orphans` prints). */
+  verdict?: string;
+  /** False when protected, connected or not a background tree. */
+  can_stop?: boolean;
+};
+
+export type GuardMem = {
+  swap_used_gb: number;
+  swap_total_gb: number;
+  pressure: number;
+  pressure_name: string;
+  free_pct: number;
+  ram_gb: number;
+  groups?: Record<GuardGroupId, { count: number; mem_gb: number; rss_gb: number }>;
+  apps?: { app: string; mem_gb: number }[];
+  sessions?: GuardSession[];
+  background?: GuardBackground[];
+};
+
+/** `status.json` of the guard, plus `age_s` added by the app. */
+export type GuardStatus = {
+  at: string;
+  free_gb: number;
+  threshold_gb: number;
+  low: boolean;
+  swap_used_gb: number;
+  swap_limit_gb: number;
+  blockers: string[];
+  stop_first?: string;
+  sandisk_mounted: boolean;
+  sandisk_free_gb: number | null;
+  queue: { running: string[]; waiting: string[]; active?: boolean; paused?: boolean };
+  approved_tiers: string[];
+  mem: GuardMem;
+  age_s: number;
+};
+
+export type EditableSpec = {
+  type: string;
+  min?: number;
+  max?: number;
+  choices?: (number | string)[];
+};
+
+/** `disk_guard.py config --json`. */
+export type GuardConfig = {
+  config: {
+    swap_limit_gb: number;
+    pressure_limit: number;
+    threshold_gb: number;
+    critical_gb: number;
+    heavy_min_free_gb: number;
+    session_warn_over: number;
+    approved_tiers: string[];
+    approved_stop_kinds: string[];
+    [key: string]: unknown;
+  };
+  tiers: { id: string; title: string; cost: string }[];
+  stop_kinds: { id: string; description: string }[];
+  editable: Record<string, EditableSpec>;
+};
+
+export type GuardStop = { stopped: number; refused: string | null };
+
+
 
 export type PipelineItem = {
   name: string;
@@ -110,9 +208,12 @@ export type PipelineRun = {
 
 export const api = {
   diskStatus: () => invoke<DiskStatus>("disk_status"),
-  memoryPressure: () => invoke<MemPressure>("memory_pressure"),
-  topProcesses: (limit: number = 20) =>
-    invoke<ProcessRow[]>("top_processes", { limit }),
+  guardStatus: () => invoke<GuardStatus>("guard_status"),
+  guardRefresh: () => invoke<GuardStatus>("guard_refresh"),
+  guardConfig: () => invoke<GuardConfig>("guard_config"),
+  guardSetConfig: (key: string, value: unknown) =>
+    invoke<GuardConfig>("guard_set_config", { key, value }),
+  guardStop: (pid: number) => invoke<GuardStop>("guard_stop", { pid }),
   scanAll: () => invoke<CategoryResult[]>("scan_all"),
   scanOne: (id: string) => invoke<CategoryResult>("scan_one", { id }),
   clean: (ids: string[], dryRun = false) =>
@@ -120,8 +221,6 @@ export const api = {
   history: () => invoke<CleanRecord[]>("history"),
   openInFinder: (path: string) => invoke<void>("open_in_finder", { path }),
   openActivityMonitor: () => invoke<void>("open_activity_monitor"),
-  quitProcess: (name: string, isAppBundle: boolean) =>
-    invoke<number>("quit_process", { name, isAppBundle }),
   pipelineScan: () => invoke<PipelineScan>("pipeline_scan"),
   pipelineRun: (ids: string[], dryRun = false) =>
     invoke<PipelineRun>("pipeline_run", { ids, dryRun }),

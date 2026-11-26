@@ -1,6 +1,16 @@
-use crate::{clean, disk, history, memory, pipeline, scanner};
+use crate::{disk, guard, history, pipeline};
+use serde_json::Value;
 use std::process::Command;
 use tauri::Emitter;
+
+/// Runs a blocking guard call off the async runtime.
+async fn blocking<T, F>(f: F) -> Result<T, String>
+where
+    F: FnOnce() -> Result<T, String> + Send + 'static,
+    T: Send + 'static,
+{
+    tokio::task::spawn_blocking(f).await.map_err(|e| e.to_string())?
+}
 
 #[tauri::command]
 pub async fn pipeline_scan() -> Result<pipeline::Scan, String> {
@@ -32,11 +42,10 @@ pub async fn pipeline_run(
     .map_err(|e| e.to_string())
 }
 
+/// The warn-under line is the guard's `threshold_gb`; this writes it through `config-set`.
 #[tauri::command]
-pub fn pipeline_set_threshold(gb: u64) -> Result<(), String> {
-    let mut cfg = pipeline::load_config().map_err(|e| e.to_string())?;
-    cfg.threshold_gb = gb.clamp(5, 400);
-    pipeline::save_config(&cfg).map_err(|e| e.to_string())
+pub async fn pipeline_set_threshold(gb: u64) -> Result<(), String> {
+    blocking(move || guard::set_config("threshold_gb", &Value::from(gb)).map(|_| ())).await
 }
 
 /// Opens pipeline.json in the default text editor.
@@ -67,40 +76,83 @@ pub fn disk_status() -> disk::DiskStatus {
 }
 
 #[tauri::command]
-pub fn memory_pressure() -> memory::MemPressure {
-    memory::pressure()
+pub async fn scan_all() -> Result<Vec<Value>, String> {
+    blocking(|| {
+        let doc = guard::run_json("disk_guard.py", &["catalog", "--json"], None)?;
+        doc.get("categories")
+            .and_then(Value::as_array)
+            .cloned()
+            .ok_or_else(|| "the guard's catalog answer has no \"categories\" list".to_string())
+    })
+    .await
 }
 
 #[tauri::command]
-pub async fn top_processes(limit: usize) -> Vec<memory::ProcessRow> {
-    tokio::task::spawn_blocking(move || memory::top_processes(limit))
-        .await
-        .unwrap_or_default()
+pub async fn scan_one(id: String) -> Result<Value, String> {
+    blocking(move || {
+        let doc = guard::run_json("disk_guard.py", &["catalog", "--json", &id], None)?;
+        doc.get("categories")
+            .and_then(Value::as_array)
+            .and_then(|l| l.first())
+            .cloned()
+            .ok_or_else(|| format!("the guard does not know a category called {id}"))
+    })
+    .await
+}
+
+/// One button press: the guard cleans the named categories (its protections apply), then history is recorded.
+#[tauri::command]
+pub async fn clean(ids: Vec<String>, dry_run: bool) -> Result<Value, String> {
+    blocking(move || {
+        let mut args: Vec<&str> = vec!["manual-clean", "--json"];
+        if dry_run {
+            args.push("--dry-run");
+        }
+        args.extend(ids.iter().map(String::as_str));
+        let doc = guard::run_json("disk_guard.py", &args, None)?;
+        if !dry_run {
+            let recovered = doc.get("recovered_bytes").and_then(Value::as_u64).unwrap_or(0);
+            let _ = history::record(&ids, recovered);
+        }
+        Ok(doc)
+    })
+    .await
+}
+
+/// The guard's `status.json` plus `age_s`.
+#[tauri::command]
+pub fn guard_status() -> Result<Value, String> {
+    guard::read_status()
+}
+
+/// Asks the guard for a fresh check (`disk_guard.py line`), then returns the state.
+#[tauri::command]
+pub async fn guard_refresh() -> Result<Value, String> {
+    blocking(|| {
+        let out = guard::run_raw("disk_guard.py", &["line"], None)?;
+        if out.code != 0 {
+            return Err(guard::error_text(&out));
+        }
+        guard::read_status()
+    })
+    .await
 }
 
 #[tauri::command]
-pub async fn scan_all() -> Vec<scanner::CategoryResult> {
-    tokio::task::spawn_blocking(scanner::scan_all)
-        .await
-        .unwrap_or_default()
+pub async fn guard_config() -> Result<Value, String> {
+    blocking(|| guard::run_json("disk_guard.py", &["config", "--json"], None)).await
 }
 
+/// `value` is any JSON value; the guard validates the key and the range.
 #[tauri::command]
-pub async fn scan_one(id: String) -> Option<scanner::CategoryResult> {
-    tokio::task::spawn_blocking(move || scanner::scan_one(&id))
-        .await
-        .ok()
-        .flatten()
+pub async fn guard_set_config(key: String, value: Value) -> Result<Value, String> {
+    blocking(move || guard::set_config(&key, &value)).await
 }
 
+/// Stops one background tree by its root pid. The guard refuses anything protected or connected.
 #[tauri::command]
-pub async fn clean(ids: Vec<String>, dry_run: bool) -> clean::CleanResult {
-    tokio::task::spawn_blocking(move || clean::clean(&ids, dry_run))
-        .await
-        .unwrap_or(clean::CleanResult {
-            recovered_bytes: 0,
-            per_category: vec![],
-        })
+pub async fn guard_stop(pid: u32) -> Result<Value, String> {
+    blocking(move || guard::run_json("guard.py", &["stop-pid", &pid.to_string(), "--json"], None)).await
 }
 
 #[tauri::command]
@@ -125,65 +177,4 @@ pub fn open_activity_monitor() -> Result<(), String> {
         .spawn()
         .map_err(|e| e.to_string())?;
     Ok(())
-}
-
-/// Polite quit (SIGTERM) for an aggregated row.
-///
-/// - `is_app_bundle = true`  → name is a parent .app bundle name. Every process
-///                              whose exe path lives under `<name>.app/...` is
-///                              signalled.
-/// - `is_app_bundle = false` → name is a literal process name. Match exact.
-///
-/// We never SIGKILL. Apps get a chance to save state. We also refuse to signal
-/// processes that map to a known critical macOS service (kernel_task etc.).
-#[tauri::command]
-pub fn quit_process(name: String, is_app_bundle: bool) -> Result<usize, String> {
-    use sysinfo::{ProcessesToUpdate, Signal, System};
-
-    const DO_NOT_KILL: &[&str] = &[
-        "kernel_task",
-        "launchd",
-        "windowserver",
-        "loginwindow",
-        "coreaudiod",
-        "cfprefsd",
-        "fseventsd",
-        "mds",
-        "mds_stores",
-        "powerd",
-        "logd",
-        "syslogd",
-        "configd",
-        "securityd",
-        "trustd",
-        "dock",
-        "controlcenter",
-        "systemuiserver",
-    ];
-    if !is_app_bundle && DO_NOT_KILL.contains(&name.to_lowercase().as_str()) {
-        return Err(format!("Refusing to quit critical system process: {name}"));
-    }
-
-    let mut s = System::new();
-    s.refresh_processes(ProcessesToUpdate::All, true);
-    let mut sent = 0usize;
-    for p in s.processes().values() {
-        let matches = if is_app_bundle {
-            p.exe()
-                .map(|path| {
-                    path.iter().any(|c| {
-                        c.to_str()
-                            .map(|s| s.strip_suffix(".app") == Some(&name))
-                            .unwrap_or(false)
-                    })
-                })
-                .unwrap_or(false)
-        } else {
-            p.name().to_string_lossy() == name
-        };
-        if matches && p.kill_with(Signal::Term).unwrap_or(false) {
-            sent += 1;
-        }
-    }
-    Ok(sent)
 }

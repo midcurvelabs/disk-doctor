@@ -4,7 +4,8 @@ import {
   CategoryResult,
   CleanResult,
   DiskStatus,
-  MemPressure,
+  GuardStatus,
+  Risk,
   PipelineProgress,
   PipelineRun,
   PipelineScan,
@@ -19,7 +20,10 @@ interface AppState {
   setTab: (t: Tab) => void;
 
   disk: DiskStatus | null;
-  mem: MemPressure | null;
+  /** The guard's status.json (plus age_s). The one source for free GB, the low line and the refusal line. */
+  guard: GuardStatus | null;
+  guardError: string | null;
+  guardBusy: boolean;
   categories: CategoryResult[];
   selectedIds: Set<string>;
   phase: Phase;
@@ -29,14 +33,16 @@ interface AppState {
   error: string | null;
 
   refreshStatus: () => Promise<void>;
-  refreshMemory: () => Promise<void>;
+  /** Reads status.json. With `fresh`, asks the guard to check first (`guard_refresh`). */
+  refreshGuard: (fresh?: boolean) => Promise<void>;
   scan: () => Promise<void>;
   rescan: () => Promise<void>;
   toggleSelect: (id: string) => void;
-  selectTier: (tier: 1 | 2 | 3) => void;
+  selectRisk: (risk: Risk) => void;
   clear: () => void;
   cleanSelected: () => Promise<void>;
-  cleanSafe: () => Promise<void>;
+  cleanOneClick: () => Promise<void>;
+  pipeSetThreshold: (gb: number) => Promise<void>;
 
   pipe: PipelineScan | null;
   pipePhase: PipePhase;
@@ -57,7 +63,9 @@ export const useApp = create<AppState>((set, get) => ({
   setTab: (tab) => set({ tab }),
 
   disk: null,
-  mem: null,
+  guard: null,
+  guardError: null,
+  guardBusy: false,
   categories: [],
   selectedIds: new Set(),
   phase: "idle",
@@ -75,12 +83,13 @@ export const useApp = create<AppState>((set, get) => ({
     }
   },
 
-  refreshMemory: async () => {
+  refreshGuard: async (fresh = false) => {
+    if (fresh) set({ guardBusy: true });
     try {
-      const mem = await api.memoryPressure();
-      set({ mem });
-    } catch {
-      /* swallow — UI shows em-dash */
+      const guard = fresh ? await api.guardRefresh() : await api.guardStatus();
+      set({ guard, guardError: null, guardBusy: false });
+    } catch (e) {
+      set({ guardError: String(e), guardBusy: false });
     }
   },
 
@@ -106,7 +115,7 @@ export const useApp = create<AppState>((set, get) => ({
     try {
       const [categories] = await Promise.all([api.scanAll(), get().refreshStatus()]);
       const live = new Set(
-        categories.filter((c) => c.size_bytes > 0 && !c.running_app_block).map((c) => c.id)
+        categories.filter((c) => c.size_bytes > 0 && !c.blocked).map((c) => c.id)
       );
       const selectedIds = new Set([...get().selectedIds].filter((id) => live.has(id)));
       set({ categories, selectedIds, scannedAt: Date.now(), rescanning: false });
@@ -122,10 +131,10 @@ export const useApp = create<AppState>((set, get) => ({
     set({ selectedIds: next });
   },
 
-  selectTier: (tier) => {
+  selectRisk: (risk) => {
     const next = new Set(get().selectedIds);
     for (const c of get().categories) {
-      if (c.tier === tier && c.size_bytes > 0) next.add(c.id);
+      if (c.risk === risk && c.size_bytes > 0 && !c.blocked) next.add(c.id);
     }
     set({ selectedIds: next });
   },
@@ -139,23 +148,24 @@ export const useApp = create<AppState>((set, get) => ({
     try {
       const result = await api.clean(ids, false);
       set({ phase: "done", lastCleanResult: result, selectedIds: new Set() });
-      await get().refreshStatus();
+      await Promise.all([get().refreshStatus(), get().refreshGuard(true)]);
       await get().scan();
     } catch (e) {
       set({ phase: "results", error: String(e) });
     }
   },
 
-  cleanSafe: async () => {
+  // The one-click button: only categories the guard marks one_click, not blocked, with something to clean.
+  cleanOneClick: async () => {
     const ids = get()
-      .categories.filter((c) => c.tier === 1 && c.size_bytes > 0)
+      .categories.filter((c) => c.one_click && !c.blocked && c.size_bytes > 0)
       .map((c) => c.id);
     if (ids.length === 0) return;
     set({ phase: "cleaning", error: null });
     try {
       const result = await api.clean(ids, false);
       set({ phase: "done", lastCleanResult: result });
-      await get().refreshStatus();
+      await Promise.all([get().refreshStatus(), get().refreshGuard(true)]);
       await get().scan();
     } catch (e) {
       set({ phase: "results", error: String(e) });
@@ -196,7 +206,7 @@ export const useApp = create<AppState>((set, get) => ({
     try {
       const pipeResult = await api.pipelineRun(ids, false);
       set({ pipePhase: "done", pipeResult, pipeSelected: new Set() });
-      await get().refreshStatus();
+      await Promise.all([get().refreshStatus(), get().refreshGuard(true)]);
     } catch (e) {
       set({ pipePhase: "results", pipeError: String(e) });
     }
@@ -208,7 +218,18 @@ export const useApp = create<AppState>((set, get) => ({
     } catch (e) {
       set({ pipeError: String(e) });
     }
-    await get().refreshStatus();
+    await Promise.all([get().refreshStatus(), get().refreshGuard(true)]);
+    await get().pipeScan();
+  },
+
+  // The warn-under line is the guard's threshold_gb.
+  pipeSetThreshold: async (gb) => {
+    try {
+      await api.pipelineSetThreshold(gb);
+    } catch (e) {
+      set({ pipeError: String(e) });
+    }
+    await Promise.all([get().refreshStatus(), get().refreshGuard(true)]);
     await get().pipeScan();
   },
 

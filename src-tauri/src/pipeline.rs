@@ -1,7 +1,7 @@
 //! The Pipeline tab: leftovers from Rik's own video workflow.
 //!
-//! The cache catalog knows generic app caches. This module knows a workflow:
-//! edit intermediates of finished shorts, raw takes and renders that belong on
+//! The guard's catalog knows generic app caches. This module knows a workflow:
+//! raw takes and renders that belong on
 //! the backup drive, render temp folders, old review boards. Rules live in a
 //! user-editable JSON file (`pipeline.json` next to `history.json`), seeded with
 //! defaults on first run, so a new pipeline folder is one JSON entry, not code.
@@ -14,6 +14,8 @@
 //!    exists on the backup drive, either one found there already or one we just
 //!    copied and verified. Then the local file goes to the Trash.
 //! 4. Every run writes a history record before returning.
+//! 5. Before any trash or offload (and for the dry run's report), every candidate file is sent to the
+//!    guard's `veto`. What it names is kept. If the guard cannot be reached, the run is refused.
 
 use anyhow::{anyhow, Result};
 use rayon::prelude::*;
@@ -89,9 +91,11 @@ pub struct Backup {
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Config {
     pub version: u32,
-    /// Warn when free space drops below this many GB.
+    /// Unused since 26 Nov 2026 (old files still carry it). The warn-under line is the guard's `threshold_gb`.
+    #[serde(default = "default_threshold")]
     pub threshold_gb: u64,
-    /// Minimum hours between two low-space notifications.
+    /// Unused since 26 Nov 2026: the app raises no alerts.
+    #[serde(default = "default_notify_hours")]
     pub notify_every_hours: u64,
     pub backup: Backup,
     /// Run-state files (relative to $HOME) whose entries carry a `stage`.
@@ -99,6 +103,22 @@ pub struct Config {
     /// Stages that mean a short is finished.
     pub done_stages: Vec<String>,
     pub rules: Vec<Rule>,
+}
+
+fn default_threshold() -> u64 {
+    30
+}
+
+fn default_notify_hours() -> u64 {
+    6
+}
+
+/// Rule ids that moved into the guard's catalog. Dropped when `pipeline.json` is loaded; the user's file is not rewritten.
+pub const RETIRED_RULES: &[&str] = &["shorts-intermediates"];
+
+fn drop_retired(mut cfg: Config) -> Config {
+    cfg.rules.retain(|r| !RETIRED_RULES.contains(&r.id.as_str()));
+    cfg
 }
 
 fn rule(
@@ -174,18 +194,6 @@ impl Default for Config {
             runstate_globs: vec!["Documents/rik-docs/02_projects/RikGPT/shorts/_system/runs/batch-*.json".into()],
             done_stages: ["delivered", "scheduled", "published", "posted"].iter().map(|s| s.to_string()).collect(),
             rules: vec![
-                rule(
-                    "shorts-intermediates",
-                    "Edit intermediates of finished shorts",
-                    "CFR copies, matte and base renders, voice wavs. The edit specs (json) stay.",
-                    1,
-                    Action::Trash,
-                    rec,
-                    "*",
-                    &["edit/**/*.mp4", "edit/**/*.mov", "edit/**/*.wav", "edit/**/*.m4a", "edit/**/*.webm"],
-                    &["edit/{item}.mp4"],
-                    done_or(21),
-                ),
                 tmp,
                 rule(
                     "shorts-takes",
@@ -261,7 +269,8 @@ pub fn load_config() -> Result<Config> {
         return Ok(cfg);
     }
     let bytes = fs::read(&path)?;
-    serde_json::from_slice(&bytes).map_err(|e| anyhow!("pipeline.json: {e}"))
+    let cfg: Config = serde_json::from_slice(&bytes).map_err(|e| anyhow!("pipeline.json: {e}"))?;
+    Ok(drop_retired(cfg))
 }
 
 pub fn save_config(cfg: &Config) -> Result<()> {
@@ -554,8 +563,13 @@ pub fn scan_with(cfg: &Config) -> Scan {
     }
 }
 
+/// The scan, with the guard's `threshold_gb` as the warn-under line (the file's old value if the guard cannot be asked).
 pub fn scan() -> Result<Scan> {
-    Ok(scan_with(&load_config()?))
+    let mut scan = scan_with(&load_config()?);
+    if let Ok(gb) = crate::guard::threshold_gb() {
+        scan.threshold_gb = gb;
+    }
+    Ok(scan)
 }
 
 // ====================================================================
@@ -710,22 +724,82 @@ fn free_dest(dst: PathBuf) -> PathBuf {
     unreachable!()
 }
 
+/// The guard's veto: file paths in, `(path, why)` out for every file it names.
+pub type VetoFn<'a> = &'a dyn Fn(&[String]) -> std::result::Result<Vec<crate::guard::Veto>, String>;
+
 /// Run the selected rules. `dry_run` reports what would happen without touching
-/// anything (offload dry runs do not read the backup drive).
+/// anything (offload dry runs do not read the backup drive). Every candidate file
+/// goes through the guard's veto first.
 pub fn run(rule_ids: &[String], dry_run: bool, progress: &mut dyn FnMut(Progress)) -> Result<RunResult> {
-    run_with(&load_config()?, rule_ids, dry_run, progress)
+    run_with(&load_config()?, rule_ids, dry_run, progress, &crate::guard::veto)
 }
 
-pub fn run_with(cfg: &Config, rule_ids: &[String], dry_run: bool, progress: &mut dyn FnMut(Progress)) -> Result<RunResult> {
+/// Splits each eligible item into the files that may go and the files the guard keeps. A `whole` item that
+/// loses a file is no longer trashed as a folder: its other files are trashed one by one and the folder stays.
+fn apply_veto(selected: &mut [(&Rule, RuleResult)], veto: VetoFn) -> Result<HashMap<String, Vec<String>>> {
+    let mut paths: Vec<String> = Vec::new();
+    for (_, s) in selected.iter() {
+        for item in s.items.iter().filter(|i| i.eligible) {
+            paths.extend(item.files.iter().map(|(f, _)| f.display().to_string()));
+        }
+    }
+    let mut notes: HashMap<String, Vec<String>> = HashMap::new();
+    if paths.is_empty() {
+        return Ok(notes);
+    }
+    // The guard reads one path per line; a path with a line break in it cannot be sent, so it stays.
+    let mut kept_here: HashMap<String, String> = HashMap::new();
+    let sendable: Vec<String> = paths
+        .into_iter()
+        .filter(|p| {
+            if p.contains('\n') || p.contains('\r') {
+                kept_here.insert(p.clone(), "the name has a line break in it".to_string());
+                false
+            } else {
+                true
+            }
+        })
+        .collect();
+    let named = veto(&sendable).map_err(|e| anyhow!("the guard could not be reached, so nothing was touched: {e}"))?;
+    let mut vetoed: HashMap<String, String> = named.into_iter().map(|v| (v.path, v.why)).collect();
+    vetoed.extend(kept_here);
+    if vetoed.is_empty() {
+        return Ok(notes);
+    }
+    for (rule, s) in selected.iter_mut() {
+        for item in s.items.iter_mut().filter(|i| i.eligible) {
+            let before = item.files.len();
+            let mut kept: Vec<(PathBuf, u64)> = Vec::with_capacity(before);
+            for (f, size) in item.files.drain(..) {
+                let key = f.display().to_string();
+                match vetoed.get(&key) {
+                    Some(why) => notes.entry(rule.id.clone()).or_default().push(format!("kept by the guard: {why} ({key})")),
+                    None => kept.push((f, size)),
+                }
+            }
+            if kept.len() != before {
+                item.whole = false;
+            }
+            item.size_bytes = kept.iter().map(|(_, n)| n).sum();
+            item.file_count = kept.len();
+            item.files = kept;
+        }
+        s.ready_bytes = s.items.iter().filter(|i| i.eligible).map(|i| i.size_bytes).sum();
+    }
+    Ok(notes)
+}
+
+pub fn run_with(cfg: &Config, rule_ids: &[String], dry_run: bool, progress: &mut dyn FnMut(Progress), veto: VetoFn) -> Result<RunResult> {
     let done = done_slugs(cfg);
     let mut result = RunResult { dry_run, ..Default::default() };
 
-    let selected: Vec<(&Rule, RuleResult)> = cfg
+    let mut selected: Vec<(&Rule, RuleResult)> = cfg
         .rules
         .iter()
         .filter(|r| rule_ids.contains(&r.id))
         .map(|r| (r, scan_rule(r, &done)))
         .collect();
+    let veto_notes = apply_veto(&mut selected, veto)?;
 
     let needs_backup = selected.iter().any(|(r, s)| r.action == Action::Offload && s.ready_bytes > 0);
     let backup_root = PathBuf::from(&cfg.backup.root);
@@ -743,6 +817,9 @@ pub fn run_with(cfg: &Config, rule_ids: &[String], dry_run: bool, progress: &mut
 
     for (rule, scan) in &selected {
         let mut out = RuleOutcome { id: rule.id.clone(), ..Default::default() };
+        if let Some(notes) = veto_notes.get(&rule.id) {
+            out.errors.extend(notes.iter().cloned());
+        }
         if rule.action == Action::Offload && !mounted {
             if scan.ready_bytes > 0 {
                 out.errors.push(format!("{} is not connected", cfg.backup.root));
@@ -907,18 +984,30 @@ pub fn empty_trash() -> Result<u64> {
     }
 }
 
-// ====================================================================
-// Watcher helpers
-// ====================================================================
-
-/// Bytes ready across all rules (cheap enough for a 10 minute background check).
-pub fn ready_bytes() -> u64 {
-    scan().map(|s| s.rules.iter().map(|r| r.ready_bytes).sum()).unwrap_or(0)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn no_veto(_: &[String]) -> std::result::Result<Vec<crate::guard::Veto>, String> {
+        Ok(vec![])
+    }
+
+    fn trash_rule(root: &Path) -> Rule {
+        Rule {
+            id: "v".into(),
+            label: "v".into(),
+            why: "v".into(),
+            tier: 1,
+            action: Action::Trash,
+            root: root.display().to_string(),
+            items: "*".into(),
+            exclude_items: vec![],
+            files: vec!["**/*".into()],
+            exclude: vec![],
+            gate: Gate { done: false, min_age_days: Some(0) },
+            own_only: false,
+        }
+    }
 
     #[test]
     fn slug_strips_alt_suffix() {
@@ -994,7 +1083,7 @@ mod tests {
             own_only: false,
         }];
         // backup_status needs a mount point match for free bytes only; mounted = is_dir.
-        let res = run_with(&cfg, &["r".to_string()], false, &mut |_| {}).unwrap();
+        let res = run_with(&cfg, &["r".to_string()], false, &mut |_| {}, &no_veto).unwrap();
         let out = &res.rules[0];
         assert!(out.errors.is_empty(), "{:?}", out.errors);
         assert_eq!(out.already_backed_bytes, 17);
@@ -1020,5 +1109,93 @@ mod tests {
         let json = serde_json::to_string(&cfg).unwrap();
         let back: Config = serde_json::from_str(&json).unwrap();
         assert_eq!(back.rules.len(), cfg.rules.len());
+    }
+
+    /// A file the guard names stays; the rest of a whole item goes file by file and the folder stays.
+    #[test]
+    fn vetoed_file_is_kept() {
+        let base = std::env::temp_dir().join(format!("dd-veto-test-{}", std::process::id()));
+        let item = base.join("08-demo");
+        fs::create_dir_all(&item).unwrap();
+        let tag = std::process::id();
+        let keep = item.join(format!("dd-keep-{tag}.bin"));
+        let go = item.join(format!("dd-go-{tag}.bin"));
+        fs::write(&keep, b"FINAL").unwrap();
+        fs::write(&go, b"scratch").unwrap();
+
+        let mut cfg = Config::default();
+        cfg.runstate_globs = vec![];
+        cfg.rules = vec![trash_rule(&base)];
+        let keep_s = keep.display().to_string();
+        let veto = |paths: &[String]| -> std::result::Result<Vec<crate::guard::Veto>, String> {
+            assert!(paths.contains(&keep_s), "the guard is shown every candidate");
+            Ok(vec![crate::guard::Veto { path: keep_s.clone(), why: "marked final".into() }])
+        };
+
+        // The dry run reports the veto too and touches nothing.
+        let dry = run_with(&cfg, &["v".to_string()], true, &mut |_| {}, &veto).unwrap();
+        assert_eq!(dry.rules[0].files, 1);
+        assert!(dry.rules[0].errors.iter().any(|e| e.starts_with("kept by the guard: marked final (")), "{:?}", dry.rules[0].errors);
+        assert!(keep.exists() && go.exists());
+
+        let res = run_with(&cfg, &["v".to_string()], false, &mut |_| {}, &veto).unwrap();
+        let out = &res.rules[0];
+        assert_eq!(out.files, 1);
+        assert_eq!(out.trashed_bytes, 7);
+        assert!(out.errors.iter().any(|e| e.contains("marked final") && e.contains(&format!("dd-keep-{tag}"))), "{:?}", out.errors);
+        assert!(keep.exists(), "the vetoed file stays");
+        assert!(item.exists(), "the folder stays because it still holds a kept file");
+        assert!(!go.exists(), "the other file was trashed");
+        if let Some(h) = dirs::home_dir() {
+            for e in fs::read_dir(h.join(".Trash")).into_iter().flatten().flatten() {
+                if e.file_name().to_string_lossy().starts_with(&format!("dd-go-{tag}")) {
+                    let _ = fs::remove_file(e.path());
+                }
+            }
+        }
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// No answer from the guard means no run at all, dry or real.
+    #[test]
+    fn guard_unreachable_refuses_the_run() {
+        let base = std::env::temp_dir().join(format!("dd-refuse-test-{}", std::process::id()));
+        let item = base.join("09-demo");
+        fs::create_dir_all(&item).unwrap();
+        let f = item.join(format!("dd-refuse-{}.bin", std::process::id()));
+        fs::write(&f, b"stay").unwrap();
+        let mut cfg = Config::default();
+        cfg.runstate_globs = vec![];
+        cfg.rules = vec![trash_rule(&base)];
+        let down = |_: &[String]| -> std::result::Result<Vec<crate::guard::Veto>, String> { Err("cannot start the guard".into()) };
+        for dry in [true, false] {
+            let err = run_with(&cfg, &["v".to_string()], dry, &mut |_| {}, &down).unwrap_err().to_string();
+            assert!(err.contains("cannot start the guard"), "{err}");
+            assert!(f.exists(), "nothing is touched when the guard is down");
+        }
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn retired_rules_are_dropped_on_load() {
+        let mut cfg = Config::default();
+        assert!(cfg.rules.iter().all(|r| !RETIRED_RULES.contains(&r.id.as_str())), "not seeded any more");
+        let mut old = rule("shorts-intermediates", "x", "x", 1, Action::Trash, "x", "*", &["**/*"], &[], Gate::default());
+        old.id = "shorts-intermediates".into();
+        cfg.rules.push(old);
+        let n = cfg.rules.len();
+        let cfg = drop_retired(cfg);
+        assert_eq!(cfg.rules.len(), n - 1);
+        assert!(cfg.rules.iter().all(|r| r.id != "shorts-intermediates"));
+    }
+
+    #[test]
+    fn old_files_without_threshold_still_load() {
+        let mut v = serde_json::to_value(Config::default()).unwrap();
+        let o = v.as_object_mut().unwrap();
+        o.remove("threshold_gb");
+        o.remove("notify_every_hours");
+        let back: Config = serde_json::from_value(v).unwrap();
+        assert_eq!(back.threshold_gb, 30);
     }
 }
