@@ -85,7 +85,9 @@ Merge either into the existing `hooks` in the settings file. Do not replace the 
 
 ## Cleanup tiers
 
-**On since 26 Nov 2026 (Rik's yes): `engine` and `apps`.** They run by themselves, only while free space is under 25 GB. The other four are off. To go back to notify only, set `approved_tiers` to `[]` in `config.json`.
+**On since 26 Nov 2026 (Rik's yes): `engine`, `apps` and `icloud`.** They run by themselves, only while free space is under 25 GB. The other four are off. To go back to notify only, set `approved_tiers` to `[]` in `config.json`.
+
+`icloud` clears iCloud Drive's download cache (`~/Library/Caches/CloudKit/com.apple.bird/<account>/Assets` and `MMCS`), which bird never trims: it held 30 GB on 26 Nov while iCloud Drive kept 54 MB of real files on the Mac. It runs only when `brctl status` says every container is caught up (nothing waiting to upload) and the cache is over 2 GB. It stops bird first (`killall bird`; launchd starts it again). Files download again when opened. To go back to notify only, set `approved_tiers` to `[]` in `config.json`.
 
 A delete target is left alone when a process has it open or works inside it. A `.next` folder is also left alone when Node is running from its project (a running `next-server` does not show the project path in its name).
 
@@ -95,7 +97,7 @@ The "is the app open" checks match process names, so they can err on the side of
 python3 ~/Documents/rik-code/projects/disk-doctor/guard/disk_guard.py tiers --paths
 ```
 
-That is a dry run which lists every path. All tiers: `engine`, `packages`, `xcode`, `apps`, `old-renders`, `delivered-shorts`. A tier runs only after Rik says yes and its id is added to `approved_tiers`. `clean <tier> --run` refuses any tier that is not approved.
+That is a dry run which lists every path. All tiers: `engine`, `packages`, `xcode`, `apps`, `icloud`, `old-renders`, `delivered-shorts`. A tier runs only after Rik says yes and its id is added to `approved_tiers`. `clean <tier> --run` refuses any tier that is not approved.
 
 Never in any tier: `~/.cache/hyperframes/history` (Studio version history), a project's `.hyperframes` folder, and installers in Downloads. The older `storage-cleanup/tier1.sh` does delete these, so do not run it as a shortcut.
 

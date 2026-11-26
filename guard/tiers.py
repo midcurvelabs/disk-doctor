@@ -106,12 +106,15 @@ def older(p: Path, seconds: float) -> bool:
         return False
 
 
-def entry(label, paths=(), cmd=None, measure=None, skip=None, note=None):
-    """One line of a tier. paths are deleted directly; cmd is a tool's own clean command measured on `measure`."""
+def entry(label, paths=(), cmd=None, measure=None, skip=None, note=None, pre=None, ignore_open=()):
+    """One line of a tier. paths are deleted directly; cmd is a tool's own clean command measured on `measure`.
+    pre is a command run just before the paths are deleted; ignore_open names processes whose open files there do not
+    block the delete (the owner that pre stops)."""
     paths = [Path(p) for p in paths if Path(p).exists() and not Path(p).is_symlink()]
     sized = paths if cmd is None else [Path(m) for m in ([measure] if measure else []) if Path(m).exists()]
     return {"label": label, "paths": paths, "cmd": cmd, "bytes": 0 if skip else sum(size(p) for p in sized),
-            "measured": [str(p) for p in sized], "skip": skip, "note": note}
+            "measured": [str(p) for p in sized], "skip": skip, "note": note, "pre": pre,
+            "ignore_open": tuple(ignore_open)}
 
 
 # ---------------------------------------------------------------- engine scratch
@@ -197,6 +200,37 @@ def t_apps():
     ]
 
 
+# ---------------------------------------------------------------- iCloud Drive download cache (Rik's yes, 26 Nov 2026)
+BIRD = HOME / "Library/Caches/CloudKit/com.apple.bird"
+ICLOUD_MIN = 2 * 1024 ** 3
+
+
+def icloud_synced() -> str | None:
+    """None when every iCloud Drive container is caught up, else why not. Nothing waits to upload then, so the cache
+    holds only copies of files that live on Apple's servers."""
+    try:
+        out = subprocess.run(["brctl", "status"], capture_output=True, text=True, errors="replace", timeout=60).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return "could not read brctl status"
+    rows = [l for l in out.splitlines() if l.startswith("<")]
+    if not rows:
+        return "brctl status listed no iCloud Drive containers"
+    behind = [l for l in rows if "caught-up" not in l]
+    return f"{len(behind)} iCloud Drive container(s) still syncing" if behind else None
+
+
+def t_icloud():
+    """bird (iCloud Drive) keeps downloaded and uploaded chunks in Assets and MMCS and never trims them: 30 GB on
+    26 Nov 2026 while iCloud Drive held 54 MB of real files. Stop bird (launchd starts it again), then delete."""
+    paths = [p for d in BIRD.glob("*") if d.is_dir() for p in (d / "Assets", d / "MMCS") if p.is_dir()]
+    total = sum(size(p) for p in paths)
+    if not paths or total < ICLOUD_MIN:
+        return [entry("iCloud Drive download cache under 2 GB", skip="small, left alone")]
+    return [entry("iCloud Drive download cache (bird Assets + MMCS)", paths, skip=icloud_synced(),
+                  pre=["/usr/bin/killall", "bird"], ignore_open=("bird",),
+                  note="copies of iCloud Drive files; they download again when opened")]
+
+
 # ---------------------------------------------------------------- old render versions (not rebuildable cheaply)
 def t_old_renders(run=False):
     r = subprocess.run(["/bin/bash", str(STORAGE / "prune_renders.sh"), *(["--run"] if run else [])],
@@ -248,6 +282,8 @@ TIERS = {
     "packages": ("Package caches", "Downloads again on the next install, needs network.", t_packages),
     "xcode": ("Xcode and native build output", "Rebuilds on the next build (a clean build is slow).", t_xcode),
     "apps": ("App caches", "Web and app caches; each is skipped while its app is open.", t_apps),
+    "icloud": ("iCloud Drive download cache", "Copies of iCloud Drive files, only while sync is caught up. They "
+               "download again when opened.", t_icloud),
     "old-renders": ("Superseded render versions", "NOT rebuildable cheaply. prune_renders.sh: keeps the newest version "
                     "in projects that have a final.", t_old_renders),
     "delivered-shorts": ("Delivered shorts' cut files", "Regenerable from the take. deliver_cleanup.py moves the cut "
@@ -269,7 +305,7 @@ def plan(tier: str):
         for p in e["paths"]:
             real = os.path.realpath(p)
             who = "could not check open files" if uses is None else next(
-                (f"{c} has it open" for c, _fd, n in uses if inside(n, real)), None)
+                (f"{c} has it open" for c, _fd, n in uses if inside(n, real) and c not in e["ignore_open"]), None)
             if who:
                 extra.append(entry(str(p).replace(str(HOME), "~"), skip=who))
             else:
@@ -301,6 +337,9 @@ def apply(tier: str, log=print) -> None:
                 r = subprocess.run(e["cmd"], capture_output=True, text=True, timeout=600)
                 log(f"{tier}: {' '.join(e['cmd'])} rc {r.returncode}")
             continue
+        if e.get("pre"):
+            r = subprocess.run(e["pre"], capture_output=True, text=True, timeout=60)
+            log(f"{tier}: {' '.join(e['pre'])} rc {r.returncode}")
         for p in e["paths"]:
             if not _safe(p) or p.is_symlink():
                 log(f"{tier}: refused unsafe path {p}")

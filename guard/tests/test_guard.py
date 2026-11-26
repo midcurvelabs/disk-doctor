@@ -370,5 +370,59 @@ class Stop(unittest.TestCase):
         self.assertIsNotNone(self.dummy.wait(timeout=10))
 
 
+class ICloudTier(unittest.TestCase):
+    """The iCloud Drive cache tier against a fake bird folder; brctl and killall are stubs, nothing real is touched."""
+
+    def setUp(self):
+        from unittest import mock
+        import tiers
+        self.tiers, self.mock = tiers, mock
+        self.bird = BOX / "bird"
+        for sub in ("acct/Assets", "acct/MMCS"):
+            (self.bird / sub).mkdir(parents=True, exist_ok=True)
+            (self.bird / sub / "chunk").write_bytes(b"x" * 4096)
+        self.patches = [mock.patch.object(tiers, "BIRD", self.bird), mock.patch.object(tiers, "ICLOUD_MIN", 1),
+                        mock.patch.object(tiers, "_safe", lambda p: str(p).startswith(str(BOX))),
+                        mock.patch.object(tiers, "open_files", lambda: [("bird", "5", str(self.bird / "acct/Assets/chunk"))])]
+        for x in self.patches:
+            x.start()
+
+    def tearDown(self):
+        for x in self.patches:
+            x.stop()
+
+    def brctl(self, line):
+        def run(cmd, **kw):
+            out = line if cmd[0] == "brctl" else ""
+            return subprocess.CompletedProcess(cmd, 0, out, "")
+        return run
+
+    def test_parses_caught_up_and_syncing(self):
+        with self.mock.patch.object(self.tiers.subprocess, "run", self.brctl("<c{1}m foreground {sync:caught-up}>")):
+            self.assertIsNone(self.tiers.icloud_synced())
+        with self.mock.patch.object(self.tiers.subprocess, "run", self.brctl("<c{1}m foreground {sync:uploading}>")):
+            self.assertIn("still syncing", self.tiers.icloud_synced())
+        with self.mock.patch.object(self.tiers.subprocess, "run", self.brctl("")):
+            self.assertIn("no iCloud Drive containers", self.tiers.icloud_synced())
+
+    def test_left_alone_while_syncing(self):
+        with self.mock.patch.object(self.tiers.subprocess, "run", self.brctl("<c sync:uploading>")):
+            self.tiers.apply("icloud", log=lambda _m: None)
+        self.assertTrue((self.bird / "acct/Assets/chunk").exists())
+
+    def test_cleared_when_caught_up_and_bird_stopped_first(self):
+        calls = []
+        def run(cmd, **kw):
+            calls.append(cmd[0])
+            return subprocess.CompletedProcess(cmd, 0, "<c sync:caught-up>" if cmd[0] == "brctl" else "", "")
+        with self.mock.patch.object(self.tiers.subprocess, "run", run):
+            rows = self.tiers.plan("icloud")
+            self.assertFalse(any(r["skip"] for r in rows), rows)   # bird holding a chunk open does not block
+            self.tiers.apply("icloud", log=lambda _m: None)
+        self.assertIn("/usr/bin/killall", calls)
+        self.assertFalse((self.bird / "acct/Assets").exists())
+        self.assertFalse((self.bird / "acct/MMCS").exists())
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=1)

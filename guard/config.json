@@ -3,7 +3,7 @@
   "critical_gb": 8,
   "renotify_hours": 3,
   "sandisk": "/Volumes/SandiskSSD-Media",
-  "approved_tiers": ["engine", "apps"],
+  "approved_tiers": ["engine", "apps", "icloud"],
   "clean_every_min": 30,
   "swap_limit_gb": 12,
   "pressure_limit": 2,
