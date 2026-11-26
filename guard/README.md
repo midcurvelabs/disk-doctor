@@ -34,7 +34,7 @@ macOS can report pressure "warning" for a few seconds when many processes start 
 python3 ~/Documents/rik-code/projects/disk-doctor/guard/guard.py can-start heavy
 ```
 
-Exit 0 means go. Exit 75 means no, with one line saying what to stop first. Refused when swap is 12 GB or more, pressure is "warning" or worse, or the disk has under 8 GB free. `server` works the same way. For render queue jobs the queue's own 10 GB disk minimum applies first.
+Exit 0 means go. Exit 75 means no, with one line saying what to stop first. Refused when swap is 8 GB or more, pressure is critical, or the disk has under 8 GB free. (Recalibrated 26 Nov 2026: pressure "warning" is this Mac's normal state with many Claude sessions open, so the first setting, warning plus swap 12 GB, refused every render while swap was near zero and 70 GB of disk was free.) `server` works the same way. For render queue jobs the queue's own 10 GB disk minimum applies first.
 
 ## One heavy job at a time
 
