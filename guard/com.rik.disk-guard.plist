@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Machine guard (disk, SanDisk, memory), every 2 minutes; cleanup at most every 30 (26 Nov 2026).
+     Install: python3 disk_guard.py install -->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.rik.disk-guard</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/usr/local/bin/python3</string>
+        <string>/Users/rik/Documents/rik-code/projects/disk-doctor/guard/disk_guard.py</string>
+        <string>check</string>
+    </array>
+    <key>WorkingDirectory</key>
+    <string>/Users/rik/Documents/rik-code/projects/disk-doctor/guard</string>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PATH</key>
+        <string>/opt/homebrew/bin:/usr/local/bin:/Users/rik/.bun/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    </dict>
+    <key>StartInterval</key>
+    <integer>120</integer>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>StandardOutPath</key>
+    <string>/Users/rik/Library/Logs/disk-guard.log</string>
+    <key>StandardErrorPath</key>
+    <string>/Users/rik/Library/Logs/disk-guard.log</string>
+</dict>
+</plist>

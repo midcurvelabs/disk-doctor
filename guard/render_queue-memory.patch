@@ -1,0 +1,11 @@
+--- a/render_queue.sh
++++ b/render_queue.sh
+@@ -237,6 +237,8 @@
+   fi
+   # a remote job adds no local load: the load guard and the settle delay are for local classes only
+   [ "$myc" = remote ] && { REASON=""; KEY=""; MSG=""; return; }
++  local mg; mg=$(/usr/local/bin/python3 -B "$HOME/Documents/rik-code/projects/disk-doctor/guard/guard.py" can-start heavy --quick 2>/dev/null)
++  if [ $? = 75 ]; then REASON=memory; KEY=memory; MSG="memory guard: ${mg#REFUSED: }"; return; fi
+   local l; l=$(load1)
+   if load_high "$l"; then
+     REASON=load; KEY="load"; MSG="load $(fmt1 "$l") >= $MAX_LOAD (1-min load average), starts when it drops"; return

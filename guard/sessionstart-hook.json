@@ -1,0 +1,16 @@
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "matcher": "startup|resume",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/usr/local/bin/python3 -B /Users/rik/Documents/rik-code/projects/disk-doctor/guard/disk_guard.py line --cached",
+            "timeout": 15
+          }
+        ]
+      }
+    ]
+  }
+}

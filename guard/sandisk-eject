@@ -1,0 +1,118 @@
+#!/usr/bin/env bash
+# sandisk-eject: pause the render queue, then eject the SanDisk. (26 Nov 2026)
+#
+#   sandisk-eject              pause the queue (waits for running renders to finish), eject, keep the queue paused until
+#                              the SanDisk is plugged back in (then it resumes by itself)
+#   sandisk-eject --resume     lift the pause now
+#   sandisk-eject --status     paused or not
+#   sandisk-eject --dry-run    pause, check for open files, say what would happen, then resume. Ejects nothing.
+#
+# How the pause works, without changing clip-desk/render_queue.sh: a small background holder takes the heavy slot and both
+# motion slots with the queue's own `hold`, at the front of the line. New renders wait behind it and their log says why.
+# The tickets belong to the holder's pid, so if it dies (reboot, kill) the queue drops them and carries on by itself.
+# The remote class (Colab matte) is not paused: it runs on another machine.
+# Never forces an eject: if a process has a file open on the drive, it is named and nothing is ejected.
+set -u
+VOL="${SANDISK_VOLUME:-/Volumes/SandiskSSD-Media}"
+RQ="${RENDER_QUEUE_SH:-$HOME/Documents/rik-code/projects/clip-desk/render_queue.sh}"
+Q="${RENDER_QUEUE_DIR:-/tmp/render-queue}"
+STATE="${DISK_GUARD_STATE:-$HOME/.local/state/disk-guard}"
+HOLDER="$STATE/eject-holder.pid"
+SLOTS="${RENDER_QUEUE_MAX_MOTION:-2}"
+LABEL="disk-guard|sandisk-eject|PAUSED, run sandisk-eject --resume"
+GUARD="$(cd "$(dirname "$0")" && pwd)/disk_guard.py"
+mkdir -p "$STATE" "$Q"
+
+alive() { [ -n "${1:-}" ] && kill -0 "$1" 2>/dev/null; }
+holder_pid() { local p; p=$(cat "$HOLDER" 2>/dev/null); alive "$p" && echo "$p"; }
+mounted() { mount | grep -qF " on $VOL ("; }
+refresh() { RENDER_QUEUE_DIR="$Q" python3 "$GUARD" line >/dev/null 2>&1 || true; }
+
+resume() {
+  local p; p=$(holder_pid)
+  if [ -n "$p" ]; then
+    pkill -P "$p" 2>/dev/null; kill "$p" 2>/dev/null
+    local n=0; while alive "$p" && [ $n -lt 25 ]; do sleep 0.2; n=$((n + 1)); done
+  fi
+  rm -f "$HOLDER"
+  RENDER_QUEUE_DIR="$Q" bash "$RQ" clear >/dev/null 2>&1
+  refresh
+}
+
+# The holder: owns the tickets until killed, or until the drive comes back after an eject ($1 = 1 means wait for that).
+holder() {
+  trap 'exit 0' TERM INT HUP
+  while :; do
+    sleep 10 & wait $!
+    if [ -f "$STATE/eject-done" ]; then
+      if mounted; then
+        # only resume once the drive was seen gone
+        [ -f "$STATE/eject-seen-gone" ] && break
+      else
+        : > "$STATE/eject-seen-gone"
+      fi
+    fi
+  done
+  rm -f "$HOLDER" "$STATE/eject-done" "$STATE/eject-seen-gone"
+}
+
+DRY=0
+case "${1:-}" in
+  --resume) if [ -n "$(holder_pid)" ]; then resume; echo "sandisk-eject: render queue resumed"; else resume; echo "sandisk-eject: the queue was not paused"; fi; exit 0 ;;
+  --status) if [ -n "$(holder_pid)" ]; then echo "paused (holder pid $(holder_pid))"; else echo "not paused"; fi; RENDER_QUEUE_DIR="$Q" bash "$RQ" status; exit 0 ;;
+  --_holder) holder; exit 0 ;;
+  --dry-run) DRY=1 ;;
+  "") ;;
+  *) echo "usage: sandisk-eject [--resume | --status | --dry-run]" >&2; exit 2 ;;
+esac
+
+if [ $DRY = 0 ] && ! mounted; then echo "sandisk-eject: $VOL is not mounted, nothing to eject"; exit 0; fi
+if [ -n "$(holder_pid)" ]; then echo "sandisk-eject: already paused. Resume with: sandisk-eject --resume" >&2; exit 1; fi
+
+rm -f "$STATE/eject-done" "$STATE/eject-seen-gone"
+nohup bash "$0" --_holder >/dev/null 2>&1 &
+HP=$!
+echo "$HP" > "$HOLDER"
+# until the eject has happened, any way out of this script lifts the pause
+KEEP=0
+trap '[ $KEEP = 1 ] || resume' EXIT
+trap 'exit 130' INT TERM HUP
+
+echo "sandisk-eject: pausing the render queue (a running render finishes first)"
+RENDER_QUEUE_DIR="$Q" bash "$RQ" status
+pids=()
+take() {  # take <class>: front of the line, no load guard, no settle wait, no disk preflight (so nothing gets pruned)
+  env -u RENDER_QUEUE_HELD RENDER_QUEUE_DIR="$Q" RENDER_QUEUE_PRIORITY=1 RENDER_QUEUE_MAX_LOAD=100000 \
+    RENDER_QUEUE_SETTLE=0 RENDER_QUEUE_MIN_FREE_GB=0 bash "$RQ" hold "$LABEL" --class "$1" --pid "$HP" >/dev/null &
+  pids+=($!)
+  sleep 1.1   # one ticket name per second and process, and a stable order
+}
+take heavy
+i=0; while [ $i -lt "$SLOTS" ]; do take motion; i=$((i + 1)); done
+for p in "${pids[@]}"; do wait "$p" || { echo "sandisk-eject: could not take a queue slot, nothing ejected" >&2; exit 1; }; done
+echo "sandisk-eject: queue paused"
+refresh
+
+OPEN=""
+if mounted; then OPEN=$(lsof -w -Fpcn +f -- "$VOL" 2>/dev/null | awk '/^p/{p=substr($0,2)} /^c/{c=substr($0,2)} /^n/{print "  " c " (pid " p "): " substr($0,2)}' | head -20); fi
+if [ -n "$OPEN" ]; then
+  echo "sandisk-eject: files on the SanDisk are still open. Close these, then run it again. Nothing ejected." >&2
+  echo "$OPEN" >&2
+  exit 1
+fi
+
+if [ $DRY = 1 ]; then
+  echo "sandisk-eject: dry run, no open files; would run: diskutil eject $VOL"
+  RENDER_QUEUE_DIR="$Q" bash "$RQ" status
+  exit 0
+fi
+
+if diskutil eject "$VOL"; then
+  KEEP=1
+  : > "$STATE/eject-done"
+  refresh
+  echo "sandisk-eject: safe to unplug. The render queue stays paused until the SanDisk is back, or: sandisk-eject --resume"
+else
+  echo "sandisk-eject: diskutil could not eject the drive, queue resumed" >&2
+  exit 1
+fi

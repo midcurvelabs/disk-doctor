@@ -1,0 +1,16 @@
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash|mcp__terminal__run_in_terminal|mcp__Claude_Browser__preview_start",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/usr/local/bin/python3 -B /Users/rik/Documents/rik-code/projects/disk-doctor/guard/guard.py hook",
+            "timeout": 30
+          }
+        ]
+      }
+    ]
+  }
+}
