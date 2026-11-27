@@ -8,7 +8,9 @@
     "apps",
     "icloud",
     "packages",
-    "xcode"
+    "xcode",
+    "old-renders",
+    "media-work"
   ],
   "clean_every_min": 30,
   "swap_limit_gb": 14,
