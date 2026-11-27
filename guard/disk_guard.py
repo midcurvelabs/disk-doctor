@@ -61,7 +61,7 @@ DEFAULTS = {"threshold_gb": 25, "critical_gb": 8, "renotify_hours": 3, "sandisk"
             "swap_warn_gb": 8, "swap_hard_gb": 64, "swap_needs_pressure": False, "heavy_warn_free_gb": 8,
             "override_floor_gb": 3, "override_max_min": 240, "wait_notify_min": 5, "wait_renotify_min": 30,
             "swap_hold_s": 0, "media_work_after_days": 3, "render_after_hours": 24, "desk_live_days": 7,
-            "battery_warn_pct": 30, "battery_notify_min": 15}
+            "battery_warn_pct": 30, "battery_notify_min": 15, "idle_slot_notify_min": 3}
 HISTORY_MAX_BYTES = 900_000          # about 3 days of 2-minute samples
 
 
@@ -314,6 +314,9 @@ def status_line(m: dict) -> str:
     elif pw.get("source") == "ac":
         pstr = " | power AC"
     w = m.get("waits") or []
+    il = m.get("idle_slot")
+    if il and il["min"] >= 1:
+        qs += f", NOTHING RENDERING for {il['min']:.0f} min" + (f" ({il['reason'][:90]})" if il.get("reason") else "")
     if w:
         qs += (f", {len(w)} held by the guard, longest {w[0]['waited_min']:.0f} min ('{w[0]['label']}'); wake: "
                f"guard.py wait-for job '<label>'")
@@ -417,6 +420,12 @@ def alerts(m: dict, cfg: dict, climb: str | None = None) -> None:
         if notify("Memory is over the limit", f"{', '.join(m['blockers'])}. Frees it: {m.get('free_it') or machine.stop_first(mem)}"):
             sent["memory"] = time.time()
     wait_alerts(m, cfg)
+    il = m.get("idle_slot")
+    stuck = bool(il) and il["min"] >= cfg["idle_slot_notify_min"]
+    if due(sent, "idle_slot", stuck, 0.5, gap_h=0.25):
+        if notify(f"Nothing is rendering, {len(q['waiting'])} job(s) waiting",
+                  f"For {il['min']:.0f} min. The queue says: {il.get('reason') or 'see render_queue.sh status'}."):
+            sent["idle_slot"] = time.time()
     pw = m.get("power") or {}
     on_battery_busy = pw.get("source") == "battery" and q["active"]
     if due(sent, "battery", on_battery_busy, cfg["battery_notify_min"] / 60, gap_h=cfg["battery_notify_min"] / 60):
@@ -513,6 +522,36 @@ def log_if_news(m: dict, line: str) -> None:
         write_atomic(mark, json.dumps({"t": now, "state": state}))
 
 
+def idle_slot(m: dict) -> dict:
+    """Nothing renders while jobs wait (27 Nov 2026: the heavy slot sat empty 9 min behind the queue's load rule and
+    nobody knew). Keeps when that started in <state>/idle_slot.json; m["idle_slot"] = {since, min, reason} or None.
+    The reason is the queue's own waiting line for its first job (render_queue.sh status, only while idle)."""
+    q, path = m["queue"], STATE / "idle_slot.json"
+    idle = bool(q["waiting"]) and not q["running"] and not q["paused"]
+    prev = read_json(path, {})
+    if not idle:
+        if prev:
+            path.unlink(missing_ok=True)
+        m["idle_slot"] = None
+        return m
+    since = prev.get("since") or time.time()
+    reason = prev.get("reason", "")
+    if time.time() - prev.get("reason_t", 0) > 60:
+        try:
+            out = subprocess.run(["/bin/bash", str(Path.home() / "Documents/rik-code/projects/clip-desk/render_queue.sh"),
+                                  "status"], capture_output=True, text=True, timeout=20).stdout
+            line = next((l for l in out.splitlines() if l.strip().startswith("waiting")), "")
+            reason = line[line.rfind("(") + 1:line.rfind(")")] if "(" in line else line.strip()
+        except (OSError, subprocess.SubprocessError):
+            pass
+        prev["reason_t"] = time.time()
+    doc = {**prev, "since": since, "reason": reason, "waiting": len(q["waiting"])}
+    STATE.mkdir(parents=True, exist_ok=True)
+    write_atomic(path, json.dumps(doc))
+    m["idle_slot"] = {"since": since, "min": round((time.time() - since) / 60, 1), "reason": reason}
+    return m
+
+
 def with_waits(m: dict) -> dict:
     """Adds the jobs held by the guard and the live wait-for processes (both sweep dead entries)."""
     try:
@@ -520,6 +559,10 @@ def with_waits(m: dict) -> dict:
         m["waits"], m["waiters"] = waits.sweep(), waits.waiters()
     except Exception as err:
         log(f"wait sweep failed: {type(err).__name__}: {err}")
+    try:
+        idle_slot(m)
+    except Exception as err:
+        log(f"idle slot check failed: {type(err).__name__}: {err}")
     return m
 
 
