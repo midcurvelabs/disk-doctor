@@ -154,6 +154,27 @@ pub async fn guard_set_config(key: String, value: Value) -> Result<Value, String
     blocking(move || guard::set_config(&key, &value)).await
 }
 
+/// The one override (27 Nov 2026): heavy jobs go through for `minutes`, with Rik's reason; `minutes` = 0 turns it off.
+/// The guard logs both, and its disk floor still holds.
+#[tauri::command]
+pub async fn guard_override(minutes: u32, why: String) -> Result<Value, String> {
+    blocking(move || {
+        if minutes == 0 {
+            guard::run_json("guard.py", &["override", "off", "--json", "--by", "Rik in Disk Doctor"], None)
+        } else {
+            let m = minutes.to_string();
+            guard::run_json("guard.py", &["override", &m, "--why", &why, "--json", "--by", "Rik in Disk Doctor"], None)
+        }
+    })
+    .await
+}
+
+/// The storage policy's dry run (`disk_guard.py policy --json`): per tier what would go, what is held and why.
+#[tauri::command]
+pub async fn guard_policy() -> Result<Value, String> {
+    blocking(|| guard::run_json("disk_guard.py", &["policy", "--json"], None)).await
+}
+
 /// Stops one background tree by its root pid. The guard refuses anything protected or connected.
 #[tauri::command]
 pub async fn guard_stop(pid: u32) -> Result<Value, String> {

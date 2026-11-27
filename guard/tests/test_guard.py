@@ -220,9 +220,8 @@ class Hook(unittest.TestCase):
     def test_passes_under_the_limit(self):
         self.assertEqual(self.hook("Bash", {"command": "ffmpeg -i a.mp4 b.mp4"}, QUIET).returncode, 0)
 
-    def test_passes_light_commands_override_and_urls_over_the_limit(self):
+    def test_passes_light_commands_and_urls_over_the_limit(self):
         for tool, data in (("Bash", {"command": "ls -la && git status"}),
-                           ("Bash", {"command": "ffmpeg -i a.mp4 b.mp4  # guard-ok: Rik said go"}),
                            ("mcp__Claude_Browser__preview_start", {"url": "https://example.com"}),
                            ("Read", {"file_path": "/x"})):
             with self.subTest(data=data):
@@ -230,6 +229,12 @@ class Hook(unittest.TestCase):
 
     def test_fails_open_on_bad_input(self):
         self.assertEqual(run("hook", extra=FULL, stdin="not json").returncode, 0)
+
+    def test_the_retired_guard_ok_comment_no_longer_lets_a_command_through(self):
+        r = self.hook("Bash", {"command": "ffmpeg -i a.mp4 b.mp4  # guard-ok: Rik said go"}, FULL)
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertIn("guard.py wait-for heavy", r.stderr)
+        self.assertIn("guard.py override", r.stderr)
 
 
 class Lock(unittest.TestCase):
@@ -748,12 +753,14 @@ class ConfigCommands(unittest.TestCase):
         self.assertEqual(sorted(doc), ["config", "editable", "stop_kinds", "tiers"])
         self.assertEqual(doc["config"]["swap_limit_gb"], 8)
         self.assertEqual([t["id"] for t in doc["tiers"]], ["engine", "packages", "xcode", "apps", "icloud", "old-renders",
-                                                           "delivered-shorts"])
+                                                           "media-work", "delivered-shorts"])
         self.assertEqual(sorted(doc["tiers"][0]), ["cost", "id", "title"])
         self.assertEqual([k["id"] for k in doc["stop_kinds"]], ["orphan-headless", "ended-session-servers", "idle-servers"])
         self.assertEqual(sorted(doc["editable"]), sorted(["swap_limit_gb", "pressure_limit", "threshold_gb", "critical_gb",
                                                           "heavy_min_free_gb", "session_warn_over", "approved_tiers",
-                                                          "approved_stop_kinds"]))
+                                                          "approved_stop_kinds", "swap_warn_gb", "swap_hard_gb",
+                                                          "heavy_warn_free_gb", "override_floor_gb", "wait_notify_min",
+                                                          "swap_needs_pressure", "swap_hold_s"]))
         self.assertEqual(doc["editable"]["swap_limit_gb"], {"type": "number", "min": 1, "max": 64, "choices": None})
         self.assertEqual(doc["editable"]["pressure_limit"]["choices"], [2, 4])
 
@@ -990,6 +997,327 @@ class QueuePrune(unittest.TestCase):
         r = self.prune()
         self.assertTrue(work.exists(), r.stderr)
         self.assertIn(".hyperframes", r.stderr)
+
+
+# ---------------------------------------------------------------- 27 Nov 2026: calibrated limits, waits that report and
+# wake, the live tick, the one override
+import disk_guard  # noqa: E402
+import waits  # noqa: E402
+
+
+def mem_at(swap, pressure=1):
+    return {"swap_used_gb": swap, "pressure": pressure, "pressure_name": machine.PRESSURE[pressure]}
+
+
+class Calibrated(unittest.TestCase):
+    CFG = {**CFG, "swap_limit_gb": 10, "swap_hard_gb": 14, "swap_needs_pressure": True, "swap_warn_gb": 8,
+           "pressure_limit": 4, "heavy_min_free_gb": 8, "heavy_warn_free_gb": 12}
+
+    def test_swap_over_the_limit_refuses_only_with_pressure_until_the_hard_limit(self):
+        c = self.CFG
+        self.assertEqual(machine.blockers(mem_at(11, 1), 40, c), [])
+        self.assertIn("with pressure warning", machine.blockers(mem_at(11, 2), 40, c)[0])
+        self.assertEqual(machine.blockers(mem_at(14.1, 1), 40, c), ["swap 14.1 GB (hard limit 14)"])
+        self.assertEqual(machine.blockers(mem_at(3, 4), 40, c), ["memory pressure critical"])
+        self.assertTrue(machine.memory_over(mem_at(11, 2), c) and not machine.memory_over(mem_at(11, 1), c))
+
+    def test_the_old_rule_is_kept_when_swap_needs_pressure_is_off(self):
+        c = {**self.CFG, "swap_needs_pressure": False}
+        self.assertEqual(machine.blockers(mem_at(10, 1), 40, c), ["swap 10 GB (limit 10)"])
+
+    def test_the_warn_band_says_what_is_close_and_refuses_nothing(self):
+        c = self.CFG
+        w = machine.warnings(mem_at(9, 2), 10, c)
+        self.assertEqual(len(w), 3, w)
+        self.assertTrue(w[0].startswith("swap 9 GB (warn at 8") and w[1] == "pressure warning" and "warn under 12" in w[2])
+        self.assertEqual(machine.blockers(mem_at(9, 2), 10, c), [])
+        self.assertEqual(machine.warnings(mem_at(5, 1), 30, c), [])
+
+    def test_frees_it_names_the_smallest_single_step_that_is_enough(self):
+        snap = {**mem_at(11.2, 2), "background": [], "sessions": [],
+                "apps": [{"app": "Google Chrome", "mem_gb": 8.8}, {"app": "Notion", "mem_gb": 2.1}, {"app": "x", "mem_gb": 0.2}]}
+        self.assertEqual(machine.free_it(snap, 40, self.CFG), "quit Notion: 2.1 GB")
+        snap["swap_used_gb"] = 13.9
+        self.assertEqual(machine.free_it(snap, 40, self.CFG), "close tabs in or quit Chrome: 8.8 GB")
+        self.assertEqual(machine.free_it({**snap, **mem_at(5, 1)}, 40, self.CFG), "")
+        self.assertIn("GB of disk", machine.free_it({**snap, **mem_at(5, 1)}, 5, self.CFG))
+
+
+class GuardBox(unittest.TestCase):
+    """A fresh state folder, config and queue per test, with the module paths pointed at them."""
+    def setUp(self):
+        self.box = Path(tempfile.mkdtemp(prefix="g27-", dir=BOX))
+        for d in ("state", "queue"):
+            (self.box / d).mkdir()
+        self.cfg = self.box / "config.json"
+        self.cfg.write_text(json.dumps(CFG))
+        self.env = {"DISK_GUARD_STATE": str(self.box / "state"), "DISK_GUARD_CONFIG": str(self.cfg),
+                    "RENDER_QUEUE_DIR": str(self.box / "queue"), "RENDER_QUEUE_HISTORY": str(self.box / "rq.jsonl"),
+                    "DISK_GUARD_LOG": str(self.box / "log")}
+        self.saved = (disk_guard.STATE, disk_guard.CONFIG, disk_guard.QUEUE, disk_guard.LOG)
+        disk_guard.STATE, disk_guard.CONFIG = self.box / "state", self.cfg
+        disk_guard.QUEUE, disk_guard.LOG = self.box / "queue", self.box / "log"
+        self.old_env = {k: os.environ.get(k) for k in self.env}
+        os.environ.update(self.env)
+
+    def tearDown(self):
+        disk_guard.STATE, disk_guard.CONFIG, disk_guard.QUEUE, disk_guard.LOG = self.saved
+        for k, v in self.old_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+    def g(self, *args, extra=None, **kw):
+        return run(*args, extra={**self.env, **(extra or {})}, **kw)
+
+    def ticket(self, pid, label="rikgpt|9|reel render", state="waiting", queued=None):
+        p = self.box / "queue" / f"{int(queued or time.time()):010d}-{pid:07d}"
+        p.write_text(f"label={label}\npid={pid}\nqueued={int(queued or time.time())}\nstate={state}\nclass=heavy\n")
+        return p
+
+
+class SwapHold(GuardBox):
+    def test_a_short_swap_spike_does_not_refuse_but_a_held_one_does(self):
+        cfg = {**CFG, "swap_limit_gb": 14, "swap_hold_s": 60, "swap_hard_gb": 18, "swap_needs_pressure": False}
+        self.cfg.write_text(json.dumps(cfg))
+        now = time.time()
+        st = self.box / "state/swap_recent.json"
+        st.write_text(json.dumps([[now - 90, 9.0], [now - 40, 10.0], [now - 5, 15.0]]))
+        self.assertEqual(self.g("can-start", "heavy", extra={"DISK_GUARD_FAKE_SWAP_GB": "15"}).returncode, 0)
+        st.write_text(json.dumps([[now - 90, 14.5], [now - 40, 15.0], [now - 5, 15.0]]))
+        r = self.g("can-start", "heavy", extra={"DISK_GUARD_FAKE_SWAP_GB": "15"})
+        self.assertEqual(r.returncode, guard.REFUSED)
+        self.assertIn("held 1 min", r.stdout)
+        st.write_text(json.dumps([[now - 90, 9.0], [now - 5, 9.0]]))
+        self.assertEqual(self.g("can-start", "heavy", extra={"DISK_GUARD_FAKE_SWAP_GB": "18.5"}).returncode, guard.REFUSED)
+
+    def test_without_recent_readings_the_current_value_counts(self):
+        self.cfg.write_text(json.dumps({**CFG, "swap_limit_gb": 14, "swap_hold_s": 60}))
+        self.assertEqual(self.g("can-start", "heavy", extra={"DISK_GUARD_FAKE_SWAP_GB": "15"}).returncode, guard.REFUSED)
+
+
+class Override(GuardBox):
+    def test_needs_a_why_and_lets_heavy_jobs_through_then_turns_off(self):
+        self.assertEqual(self.g("override", "30").returncode, 2)
+        self.assertEqual(self.g("can-start", "heavy", extra=FULL).returncode, guard.REFUSED)
+        r = self.g("override", "30m", "--why", "Rik: go anyway")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        r = self.g("can-start", "heavy", extra=FULL)
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertIn("let through by the override", r.stdout)
+        self.assertIn("override ON", (self.box / "log").read_text())
+        self.assertEqual(json.loads(self.g("override", "--json").stdout)["override"]["why"], "Rik: go anyway")
+        self.g("override", "off")
+        self.assertEqual(self.g("can-start", "heavy", extra=FULL).returncode, guard.REFUSED)
+        events = [json.loads(l)["event"] for l in (self.box / "state/overrides.jsonl").read_text().splitlines()]
+        self.assertEqual(events, ["on", "off"])
+
+    def test_the_disk_floor_holds_and_an_expired_override_is_off(self):
+        self.g("override", "10", "--why", "t")
+        r = self.g("can-start", "heavy", extra={**FULL, "DISK_GUARD_FAKE_FREE_GB": "2"})
+        self.assertEqual(r.returncode, guard.REFUSED)
+        self.assertIn("holds even with the override", r.stdout)
+        doc = json.loads((self.box / "state/override.json").read_text())
+        (self.box / "state/override.json").write_text(json.dumps({**doc, "until": time.time() - 1}))
+        self.assertEqual(self.g("can-start", "heavy", extra=FULL).returncode, guard.REFUSED)
+
+    def test_minutes_are_capped(self):
+        self.assertEqual(self.g("override", "999", "--why", "t").returncode, 2)
+
+
+class Waits(GuardBox):
+    def queue_call(self, *swaps):
+        """Asks like render_queue.sh: from a subshell of the bash that owns the ticket, once per swap value."""
+        ask = f'mg=$(DISK_GUARD_FAKE_SWAP_GB=%s {sys.executable} -B {GUARD / "guard.py"} can-start heavy --quick); echo "$mg"; '
+        script = (f'printf "label=gmp|EP41|r1b\\npid=$$\\nqueued=$(date +%s)\\nstate=waiting\\nclass=heavy\\n" > '
+                  f'"{self.box}/queue/0000000001-$$"; ' + "".join(ask % v for v in swaps))
+        env = {**os.environ, **QUIET, **self.env}
+        env.pop("RENDER_QUEUE_HELD", None)
+        return subprocess.run(["bash", "-c", script], capture_output=True, text=True, env=env, timeout=30)
+
+    def events(self):
+        p = self.box / "state/waits.jsonl"
+        return [json.loads(l) for l in p.read_text().splitlines()] if p.exists() else []
+
+    def test_a_refused_queue_job_is_recorded_with_its_wake_command_and_ends_when_admitted(self):
+        r = self.queue_call("14.2", "14.2", "5")
+        self.assertIn("guard.py wait-for job 'gmp|EP41|r1b'", r.stdout)
+        self.assertEqual([e["event"] for e in self.events()], ["waiting", "admitted"], r.stdout)
+        self.assertEqual(list((self.box / "state/waits").glob("*.json")), [])
+
+    def test_a_plain_can_start_records_nothing(self):
+        self.g("can-start", "heavy", "--quick", extra=FULL)
+        self.assertEqual(self.events(), [])
+
+    def test_the_sweep_ends_waits_of_jobs_that_started_or_left(self):
+        dummy = subprocess.Popen(["sleep", "30"])
+        try:
+            t = waits.read_ticket(self.ticket(dummy.pid))
+            waits.note_wait(t, ["swap 14 GB (limit 8)"], "quit Dia: 8 GB")
+            rows = waits.sweep()
+            self.assertEqual([r["label"] for r in rows], ["rikgpt|9|reel render"])
+            self.ticket(dummy.pid, state="running", queued=int(t["queued"]))
+            self.assertEqual(waits.sweep(), [])
+            self.assertEqual(self.events()[-1]["event"], "started")
+        finally:
+            dummy.kill()
+        waits.note_wait({**t, "ticket": "0000000002-0000001"}, ["x"], "")
+        self.assertEqual(waits.sweep(), [])
+        self.assertEqual(self.events()[-1]["event"], "left the queue")
+
+    def test_the_tick_shows_held_jobs_in_the_line_and_keeps_the_process_picture(self):
+        dummy = subprocess.Popen(["sleep", "30"])
+        try:
+            waits.note_wait(waits.read_ticket(self.ticket(dummy.pid)), ["swap 14.2 GB (limit 8)"], "")
+            r = subprocess.run([sys.executable, "-B", str(GUARD / "disk_guard.py"), "tick"], capture_output=True,
+                               text=True, env={**os.environ, **FULL, **self.env}, timeout=30)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            line = (self.box / "state/status").read_text()
+            self.assertIn("1 held by the guard", line)
+            self.assertIn("as of ", line)
+            doc = json.loads((self.box / "state/status.json").read_text())
+            self.assertEqual(doc["waits"][0]["label"], "rikgpt|9|reel render")
+        finally:
+            dummy.kill()
+
+
+class WaitFor(GuardBox):
+    def wf(self, *args, extra=None, timeout=30):
+        env = {**os.environ, **QUIET, **self.env, "GUARD_WAIT_EVERY_S": "0.2", **(extra or {})}
+        return subprocess.run([sys.executable, "-B", str(GUARD / "guard.py"), "wait-for", *args], capture_output=True,
+                              text=True, env=env, timeout=timeout)
+
+    def test_file_appears_and_holds_still(self):
+        f = self.box / "out.mp4"
+        writer = subprocess.Popen(["bash", "-c", f"sleep 0.5; echo a > {f}"])
+        r = self.wf("file", str(f), "--stable", "1s")
+        writer.wait()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("has not changed for 1 s", r.stdout)
+
+    def test_times_out_with_exit_4(self):
+        r = self.wf("file", str(self.box / "never"), "--timeout", "1s")
+        self.assertEqual(r.returncode, waits.TIMED_OUT)
+        self.assertIn("timed out", r.stdout)
+
+    def test_pid_ends(self):
+        import threading
+        dummy = subprocess.Popen(["sleep", "0.6"])
+        threading.Thread(target=dummy.wait, daemon=True).start()      # reaped, so it does not linger as a zombie
+        self.assertEqual(self.wf("pid", str(dummy.pid)).returncode, 0)
+
+    def test_job_starts_or_finishes_or_gives_up(self):
+        owner = subprocess.Popen(["sleep", "30"])
+        try:
+            q = int(time.time())
+            self.ticket(owner.pid, label="gmp|EP41|r1b", queued=q)
+            flip = subprocess.Popen(["bash", "-c", f"sleep 0.6; printf 'label=gmp|EP41|r1b\\npid={owner.pid}\\nqueued={q}"
+                                     f"\\nstate=running\\nclass=heavy\\n' > {self.box}/queue/{q:010d}-{owner.pid:07d}"])
+            r = self.wf("job", "EP41|r1b")
+            flip.wait()
+            self.assertEqual(r.returncode, 0, r.stdout)
+            self.assertIn("started after", r.stdout)
+            done = subprocess.Popen(["bash", "-c", f"sleep 0.6; echo '{json.dumps({'label': 'gmp|EP41|r1b', 'queued': q, 'started': q + 60, 'ended': q + 400, 'rc': 0})}' >> {self.box}/rq.jsonl; rm {self.box}/queue/*"])
+            r = self.wf("job", "gmp|EP41|r1b", "--until", "done")
+            done.wait()
+            self.assertEqual(r.returncode, 0, r.stdout)
+            self.assertIn("finished, exit 0", r.stdout)
+            self.ticket(owner.pid, label="gmp|EP41|r2", queued=q + 5)
+            gone = subprocess.Popen(["bash", "-c", f"sleep 0.6; rm {self.box}/queue/*"])
+            r = self.wf("job", "gmp|EP41|r2", "--until", "done")
+            gone.wait()
+            self.assertEqual(r.returncode, waits.GAVE_UP, r.stdout)
+            self.assertIn("without starting", r.stdout)
+        finally:
+            owner.kill()
+
+    def test_mount_uses_the_live_check(self):
+        folder = self.box / "Drive"
+        r = self.wf("mount", "sandisk", "--timeout", "1s", extra={"DISK_GUARD_FAKE_SANDISK": str(folder)})
+        self.assertEqual(r.returncode, waits.TIMED_OUT)
+        folder.mkdir()
+        self.assertEqual(self.wf("mount", "sandisk", extra={"DISK_GUARD_FAKE_SANDISK": str(folder)}).returncode, 0)
+
+    def test_heavy_waits_for_admission(self):
+        self.assertEqual(self.wf("heavy", "--timeout", "1s", extra=FULL).returncode, waits.TIMED_OUT)
+        self.assertEqual(self.wf("heavy").returncode, 0)
+
+    def test_a_signal_ends_it_with_143_and_says_to_start_it_again(self):
+        env = {**os.environ, **QUIET, **self.env, "GUARD_WAIT_EVERY_S": "0.2"}
+        p = subprocess.Popen([sys.executable, "-B", str(GUARD / "guard.py"), "wait-for", "file", str(self.box / "no")],
+                             stdout=subprocess.PIPE, text=True, env=env)
+        time.sleep(1)
+        regs = list((self.box / "state/waiters").glob("*.json"))
+        self.assertEqual(len(regs), 1)
+        p.terminate()
+        out, _ = p.communicate(timeout=10)
+        self.assertEqual(p.returncode, waits.STOPPED)
+        self.assertIn("start the same wait-for once more", out)
+        self.assertEqual(list((self.box / "state/waiters").glob("*.json")), [])
+
+
+class Policy(unittest.TestCase):
+    """The two rik-media tiers on a throwaway media folder and Desk."""
+    def setUp(self):
+        import policy
+        import tiers
+        self.policy, self.tiers = policy, tiers
+        self.root = Path(tempfile.mkdtemp(prefix="pol-", dir=BOX))
+        self.media, self.desk = self.root / "media", self.root / "desk"
+        (self.desk / "rounds").mkdir(parents=True)
+        (self.desk / "feedback").mkdir()
+        self.saved = (policy.MEDIA, policy.DESK_DATA)
+        policy.MEDIA, policy.DESK_DATA = self.media, self.desk
+        old = time.time() - 10 * 86400
+        for proj, final in (("RikGPT/2026-11-01-done", True), ("RikGPT/2026-11-02-live", True), ("RikGPT/2026-11-03-open", False)):
+            d = self.media / proj
+            for sub in ("work/cache", "renders", "final", "source"):
+                (d / sub).mkdir(parents=True)
+            (d / "work/cache/big.bin").write_bytes(b"x" * (60 * 1024 * 1024))
+            for v in (1, 2, 3):
+                (d / f"renders/cut_v{v}.mp4").write_bytes(b"x" * (21 * 1024 * 1024))
+            if final:
+                (d / "final/cut.mp4").write_bytes(b"f")
+            (d / "source/take.mov").write_bytes(b"t")
+            for f in d.rglob("*"):
+                os.utime(f, (old, old))
+        # a hardlink of v2 into final/ in the done project frees nothing, so it is never listed
+        os.link(self.media / "RikGPT/2026-11-01-done/renders/cut_v2.mp4", self.media / "RikGPT/2026-11-01-done/final/v2.mp4")
+        (self.desk / "rounds/b1-r1.json").write_text(json.dumps(
+            {"id": "b1-r1", "clips": [{"render": "RikGPT/2026-11-02-live/renders/cut_v1.mp4"},
+                                      {"video": "RikGPT/2026-11-02-live/work/cache/big.bin"}]}))
+
+    def tearDown(self):
+        self.policy.MEDIA, self.policy.DESK_DATA = self.saved
+
+    def test_work_goes_only_for_delivered_projects_not_shown_on_the_desk(self):
+        rows = self.policy.t_media_work(self.tiers.entry)
+        going = [e["label"] for e in rows if not e["skip"]]
+        kept = {e["label"]: e["skip"] for e in rows if e["skip"]}
+        self.assertEqual(going, ["RikGPT/2026-11-01-done/work"])
+        self.assertIn("live Desk round", kept["RikGPT/2026-11-02-live/work"])
+        self.assertNotIn("RikGPT/2026-11-03-open/work", going + list(kept))      # no final: not a candidate
+
+    def test_old_renders_keep_the_newest_hardlinks_and_what_a_round_shows_and_delete_on_run(self):
+        rows = self.policy.t_old_renders(self.tiers.entry)
+        paths = sorted(str(p.relative_to(self.media)) for e in rows if not e["skip"] for p in e["paths"])
+        self.assertEqual(paths, ["RikGPT/2026-11-01-done/renders/cut_v1.mp4", "RikGPT/2026-11-02-live/renders/cut_v2.mp4"])
+        self.policy.delete_victims(rows, log=lambda _m: None)
+        self.assertFalse((self.media / "RikGPT/2026-11-01-done/renders/cut_v1.mp4").exists())
+        for keep in ("2026-11-01-done/renders/cut_v3.mp4", "2026-11-01-done/renders/cut_v2.mp4",
+                     "2026-11-02-live/renders/cut_v1.mp4", "2026-11-01-done/final/cut.mp4", "2026-11-01-done/source/take.mov"):
+            self.assertTrue((self.media / "RikGPT" / keep).exists(), keep)
+
+    def test_a_round_with_prose_slashes_does_not_break_the_check(self):
+        (self.desk / "rounds/b2-r1.json").write_text(json.dumps({"lede": "Decide: B and C / " + "x" * 300 + " / plan.md"}))
+        self.assertTrue(self.policy.desk_live())
+
+
+class LiveMount(unittest.TestCase):
+    def test_a_drive_mounted_under_a_numbered_name_counts_as_mounted(self):
+        self.assertIsNone(disk_guard.mounted_path("/Volumes/no-such-drive-27nov"))
+        self.assertEqual(disk_guard.mounted_path("/"), "/")
 
 
 if __name__ == "__main__":

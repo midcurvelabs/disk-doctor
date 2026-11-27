@@ -3,6 +3,7 @@ import { useApp, type Tab } from "@/store";
 import { api } from "@/lib/api";
 
 const TABS: { id: Tab; label: string }[] = [
+  { id: "now", label: "Now" },
   { id: "disk", label: "Disk" },
   { id: "pipeline", label: "Pipeline" },
   { id: "memory", label: "Memory" },
@@ -30,7 +31,7 @@ export function Toolbar() {
       <div data-tauri-drag-region className="tools">
         {tab === "disk" && <DiskTools />}
         {tab === "pipeline" && <PipelineTools />}
-        {tab === "memory" && <MemoryTools />}
+        {(tab === "memory" || tab === "now") && <MemoryTools />}
       </div>
     </header>
   );

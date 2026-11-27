@@ -431,16 +431,89 @@ def stop(rows: list[dict], kind: str, cfg: dict, log=print) -> int:
 
 
 # ---------------------------------------------------------------- admission
+def swap_over(mem: dict, cfg: dict) -> str | None:
+    """The swap reason a heavy job should not start, or None. Since 27 Nov 2026 the swap limit can require memory
+    pressure too (`swap_needs_pressure`): on this Mac swap of 8 to 12 GB with pressure normal ran renders fine, so swap
+    alone refuses only at `swap_hard_gb`."""
+    swap, limit, hard = mem["swap_used_gb"], cfg["swap_limit_gb"], cfg.get("swap_hard_gb", 64)
+    if swap >= hard:
+        return f"swap {swap} GB (hard limit {hard})"
+    # swap here swings 3 to 6 GB within 2 minutes: the limit counts only when it held for swap_hold_s (the lowest
+    # reading in that window, kept by the 20-second tick; without readings the current value counts)
+    held = min(swap, mem.get("swap_held_gb", swap))
+    if held >= limit:
+        if not cfg.get("swap_needs_pressure"):
+            hold = cfg.get("swap_hold_s", 0)
+            return f"swap {swap} GB (limit {limit}" + (f", held {hold // 60:g} min)" if hold and "swap_held_gb" in mem
+                                                       else ")")
+        if mem["pressure"] >= 2:
+            return f"swap {swap} GB with pressure {mem['pressure_name']} (limit {limit} with pressure warning)"
+    return None
+
+
 def blockers(mem: dict, free_gb: float, cfg: dict) -> list[str]:
     """Why a heavy job should not start now. Empty list: go."""
     out = []
-    if mem["swap_used_gb"] >= cfg["swap_limit_gb"]:
-        out.append(f"swap {mem['swap_used_gb']} GB (limit {cfg['swap_limit_gb']})")
+    swap = swap_over(mem, cfg)
+    if swap:
+        out.append(swap)
     if mem["pressure"] >= cfg["pressure_limit"]:
         out.append(f"memory pressure {mem['pressure_name']}")
     if free_gb < cfg["heavy_min_free_gb"]:
         out.append(f"{free_gb:.1f} GB disk free (limit {cfg['heavy_min_free_gb']})")
     return out
+
+
+def memory_over(mem: dict, cfg: dict) -> bool:
+    """Memory alone (not disk) holds heavy jobs back: the memory notification and auto-stop use this."""
+    return swap_over(mem, cfg) is not None or mem["pressure"] >= cfg["pressure_limit"]
+
+
+def warnings(mem: dict, free_gb: float, cfg: dict) -> list[str]:
+    """The band before a refusal: heavy jobs still start, the line and Disk Doctor say what is getting close."""
+    out = []
+    swap, warn = mem["swap_used_gb"], cfg.get("swap_warn_gb", cfg["swap_limit_gb"])
+    if swap >= warn and swap_over(mem, cfg) is None:
+        out.append(f"swap {swap} GB (warn at {warn}, refused at {cfg['swap_limit_gb']}"
+                   + (" with pressure warning" if cfg.get("swap_needs_pressure") else "") + ")")
+    if 2 <= mem["pressure"] < cfg["pressure_limit"]:
+        out.append(f"pressure {mem['pressure_name']}")
+    if cfg["heavy_min_free_gb"] <= free_gb < cfg.get("heavy_warn_free_gb", 0):
+        out.append(f"{free_gb:.1f} GB disk free (warn under {cfg['heavy_warn_free_gb']}, refused under "
+                   f"{cfg['heavy_min_free_gb']})")
+    return out
+
+
+BROWSERS = ("Google Chrome", "Chrome", "Dia", "Safari", "Arc", "Firefox", "Brave Browser", "Microsoft Edge", "Comet")
+
+
+def free_it(snap: dict, free_gb: float, cfg: dict) -> str:
+    """The one thing that would let held jobs start: the smallest single step that frees enough, safe steps first.
+    Empty when nothing holds them. Memory numbers are the guard's footprint per process; swap falls by about what a
+    quit app had swapped out, so this is a good guess, not a promise."""
+    out_of_disk = free_gb < cfg["heavy_min_free_gb"]
+    swap = snap.get("swap_used_gb", 0)
+    gap = swap - cfg["swap_limit_gb"] + 0.5 if swap_over(snap, cfg) else (1.0 if snap.get("pressure", 1) >= cfg["pressure_limit"] else 0)
+    if gap <= 0:
+        return f"free {cfg['heavy_min_free_gb'] - free_gb + 2:.0f} GB of disk (Disk Doctor, Disk tab)" if out_of_disk else ""
+    options = []
+    spare = unused(snap.get("background", []))
+    if spare:
+        options.append((0, sum(c["mem_gb"] for c in spare), f"stop {len(spare)} unused background process(es) "
+                        f"({', '.join(c['label'] for c in spare[:2])})"))
+    idle = [s for s in snap.get("sessions", []) if s.get("idle")]
+    if idle:
+        options.append((0, sum(s["mem_gb"] for s in idle), f"archive {len(idle)} idle Claude session(s)"))
+    for a in snap.get("apps", []):
+        if a["mem_gb"] >= 0.5:
+            verb = "close tabs in or quit" if a["app"] in BROWSERS else "quit"
+            options.append((1, a["mem_gb"], f"{verb} {a['app'].replace('Google ', '')}"))
+    if not options:
+        return "nothing safe to name, check Activity Monitor"
+    enough = sorted((o for o in options if o[1] >= gap), key=lambda o: (o[0], o[1]))
+    pick = enough[0] if enough else max(options, key=lambda o: o[1])
+    text = f"{pick[2]}: {pick[1]:.1f} GB"
+    return text + ("" if enough else f" (needs about {gap:.1f} GB)")
 
 
 def names(rows: list[str], n: int = 3) -> str:

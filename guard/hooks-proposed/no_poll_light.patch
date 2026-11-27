@@ -1,0 +1,34 @@
+--- /Users/rik/.claude/hooks/no_poll_light.py
++++ /Users/rik/.claude/hooks/no_poll_light.py (proposed)
+@@ -20,6 +20,9 @@
+ HUBS = ("/02_projects/RikGPT", "/02_projects/GodModePod")
+ MAX_READS = 2
+ 
++# The one approved wait (27 Nov 2026, Rik): `guard.py wait-for job|file|mount|heavy|pid ...`, alone (no ; && | chaining),
++# usually with run_in_background. One process that exits when the condition holds; the app wakes the session.
++WAIT_FOR = re.compile(r"^\s*(?:\S*python3?\S*\s+(?:-B\s+)?)?\S*guard\.py\s+wait-for\s+(?:job|file|mount|heavy|pid)\b[^;&|`$()<>\n]*$")
+ SLEEP = re.compile(r"(?<![\w-])sleep\s+(\d+(?:\.\d+)?)")
+ LOOP = re.compile(r"(?<![\w-])(until|while)\b[^;]*;?\s*do\b.*\b(sleep|pgrep)\b", re.S)
+ POLL = re.compile(r"(?<![\w-])watch\s|tail\s+(-\w*\s+)*-[a-zA-Z]*[fF]")
+@@ -27,8 +30,10 @@
+ READER = re.compile(r"(?<![\w-])(tail|cat|head|less|grep|egrep|ls|wc|sed|awk|stat)\b")
+ 
+ FIX = ("No polls (EOW review 26 Nov). Run the job in the foreground in one Bash call with a long timeout, or start it "
+-       "once with run_in_background and end the turn: the completion notification brings the result. For a condition "
+-       "that no notification covers, use the Monitor tool.")
++       "once with run_in_background and end the turn: the completion notification brings the result. To wait for a "
++       "file, a queued job, the SanDisk or the guard, start ONE `python3 ~/Documents/rik-code/projects/disk-doctor/guard/"
++       "guard.py wait-for job '<label>' --until done` (or `file <path> --stable 10s`, `mount sandisk`, `heavy`, "
++       "`pid <n>`) with run_in_background and end the turn: it exits when the condition holds and wakes you.")
+ 
+ 
+ def deny(reason):
+@@ -53,6 +58,8 @@
+         cmd = f"cat {fp}"
+     elif ev.get("tool_name") == "Bash":
+         cmd = ti.get("command") or ""
++        if WAIT_FOR.match(cmd):
++            return
+     else:
+         return
+ 

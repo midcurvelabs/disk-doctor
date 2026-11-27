@@ -60,7 +60,7 @@ function Gauges({ g }: { g: GuardStatus }) {
   );
 }
 
-function Groups({ g }: { g: GuardStatus }) {
+export function Groups({ g }: { g: GuardStatus }) {
   const groups = g.mem.groups;
   if (!groups) return null;
   const rows = (Object.keys(GROUPS) as GuardGroupId[])

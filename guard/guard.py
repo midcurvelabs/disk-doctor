@@ -12,6 +12,13 @@
   guard.py stop <kind> [--run]        dry run; --run only works for a kind in config.json "approved_stop_kinds"
   guard.py stop-pid PID [--json]      Rik's Stop button: one background tree by its root pid (agents never call it)
   guard.py hook                       PreToolUse hook: reads the event on stdin, exit 2 refuses a heavy command
+  guard.py wait-for job|file|mount|heavy|pid [TARGET] [--until start|done|gone] [--timeout 12h] [--stable 10s]
+        the one approved way to wait (27 Nov 2026): start it ONCE with run_in_background and end the turn; it exits
+        when the condition holds (0), the job gave up or failed (3), on timeout (4) or a signal (143), and the app
+        wakes the session. Examples: wait-for job 'rikgpt|115-claude-learns-my-notes|intake cfr' --until done;
+        wait-for file ~/x/out.mp4 --stable 10s; wait-for mount sandisk; wait-for heavy; wait-for pid 4242
+  guard.py override [MINUTES|off] [--why "<Rik's words>"]   the one override: heavy jobs go through for MINUTES
+        (refusals become warnings, the disk floor still holds), logged; no argument shows it. Only on Rik's word.
 
 Labels for `heavy` follow render_queue.sh: "<project>|<clip>|<part>".
 """
@@ -32,10 +39,12 @@ sys.dont_write_bytecode = True
 
 import disk_guard  # noqa: E402
 import machine  # noqa: E402
+import waits  # noqa: E402
 
 REFUSED = 75        # EX_TEMPFAIL, the same code as render_queue.sh --no-wait
 QUEUE_SH = Path.home() / "Documents/rik-code/projects/clip-desk/render_queue.sh"
-OVERRIDE = re.compile(r"#\s*guard-ok:\s*\S+")
+# The per-command `# guard-ok:` comment is retired (27 Nov 2026, Rik: one override, never a hidden one). The hook no longer
+# honours it; `guard.py override` is the switch.
 
 
 # ---------------------------------------------------------------- admission
@@ -68,16 +77,47 @@ def refusal(why: list[str], m: dict, quick: bool = False) -> str:
     mem = process_picture(m)
     if mem is None:
         return line + " Could not list processes, check Activity Monitor."
-    return line + f" Stop first: {machine.stop_first(mem)}."
+    free = machine.free_it(mem, m["free_gb"], disk_guard.config())
+    return line + (f" Frees it: {free}." if free else "") + f" Stop first: {machine.stop_first(mem)}."
+
+
+def quick_free_it(m: dict) -> str:
+    """The one thing that frees held jobs, from the last process picture (no new measurement: the queue asks often)."""
+    try:
+        prev = json.loads((disk_guard.STATE / "status.json").read_text())
+        mem = prev["mem"]
+        if "apps" not in mem or time.time() - prev.get("procs_t", 0) > 900:
+            return ""
+        return machine.free_it({**mem, **m["mem"]}, m["free_gb"], disk_guard.config())
+    except (OSError, ValueError, KeyError):
+        return ""
 
 
 def cmd_can_start(a) -> int:
     why, m = admission()
+    # render_queue.sh asks with --quick once a job is first in line with a free slot: a no here means it waits on us
+    ticket = None
+    if a.quick and (why or (disk_guard.STATE / "waits").is_dir()):
+        try:
+            ticket = waits.caller_ticket()
+        except Exception:                     # reporting must never break the queue
+            ticket = None
     if not why:
+        if ticket:
+            waits.note_admitted(ticket)
         mem = m["mem"]
+        note = f"; {', '.join(m['warnings'])}" if m.get("warnings") else ""
         print(f"OK: a {a.what} job may start (swap {mem['swap_used_gb']} GB, limit {m['swap_limit_gb']}; pressure "
-              f"{mem['pressure_name']}; {m['free_gb']} GB disk free).")
+              f"{mem['pressure_name']}; {m['free_gb']} GB disk free{note}).")
         return 0
+    if a.quick:
+        free = quick_free_it(m)
+        line = f"REFUSED: {', '.join(why)}." + (f" Frees it: {free}." if free else "")
+        if ticket:
+            waits.note_wait(ticket, why, free)
+            line += f" A session can wake on it: guard.py wait-for job '{ticket.get('label')}'"
+        print(line)
+        return REFUSED
     print(refusal(why, m, a.quick))
     return REFUSED
 
@@ -109,6 +149,10 @@ def cmd_heavy(a) -> int:
 def cmd_admit(a) -> int:
     """Runs inside the slot: memory is judged when the job's turn comes, not when it was queued."""
     deadline = time.time() + a.wait_memory
+    try:
+        ticket = waits.caller_ticket()
+    except Exception:
+        ticket = None
     while True:
         why, m = admission()
         if not why:
@@ -116,9 +160,53 @@ def cmd_admit(a) -> int:
         if time.time() >= deadline:
             print("guard: " + refusal(why, m), file=sys.stderr)
             return REFUSED
+        if ticket:
+            waits.note_wait(ticket, why, quick_free_it(m))
         print(f"guard: waiting for memory, {', '.join(why)}", file=sys.stderr, flush=True)
         time.sleep(min(30, max(deadline - time.time(), 1)))
+    if ticket:
+        waits.note_admitted(ticket)
     os.execvp(a.command[0], a.command)
+
+
+def cmd_wait_for(a) -> int:
+    try:
+        timeout = waits.parse_duration(a.timeout)
+        stable = waits.parse_duration(a.stable) if a.stable else 0
+    except ValueError as err:
+        print(f"wait-for: {err}", file=sys.stderr)
+        return 2
+    if a.kind in ("job", "file", "pid") and not a.target:
+        print(f"wait-for {a.kind} needs a target", file=sys.stderr)
+        return 2
+    until = a.until or ("gone" if a.kind == "mount" and a.target == "gone" else "start")
+    target = "sandisk" if a.kind == "mount" and a.target in (None, "gone") else (a.target or "")
+    return waits.wait_for(a.kind, target, until, timeout, stable, every_s=float(os.environ.get("GUARD_WAIT_EVERY_S", 5)),
+                          out=lambda t: print(t, flush=True))
+
+
+def cmd_override(a) -> int:
+    by = a.by or os.environ.get("CLAUDE_CODE_HOST_SESSION_ID") or os.environ.get("USER", "?")
+    try:
+        if a.minutes == "off":
+            was = disk_guard.clear_override(by)
+            doc = {"override": None, "was_on": was}
+        elif a.minutes is not None:
+            mins = waits.parse_duration(a.minutes) / 60
+            doc = {"override": disk_guard.set_override(mins, a.why or "", by)}
+        else:
+            doc = {"override": disk_guard.override_state()}
+    except ValueError as err:
+        print(json.dumps({"error": str(err)}) if a.json else f"override: {err}", file=sys.stdout if a.json else sys.stderr)
+        return 2
+    if a.json:
+        print(json.dumps(doc))
+    else:
+        ov = doc["override"]
+        print("override off" if ov is None else
+              f"override ON until {time.strftime('%H:%M', time.localtime(ov['until']))} "
+              f"({ov.get('left_min', round(ov['minutes']))} min): {ov['why']}. Heavy jobs go through; the disk floor holds.")
+    return 0
 
 
 # ---------------------------------------------------------------- reports
@@ -433,7 +521,7 @@ def cmd_hook(_a) -> int:
             hit = ("server", "preview_start") if data.get("name") else None
         elif tool == "Bash" or tool.endswith("run_in_terminal"):
             command = data.get("command") or ""
-            hit = None if OVERRIDE.search(command) else heavy_command(command)
+            hit = heavy_command(command)
         else:
             hit = None
         if not hit:
@@ -443,8 +531,10 @@ def cmd_hook(_a) -> int:
             return 0
         kind, name = hit
         what = "server start" if kind == "server" else "heavy job"
-        print(f"Machine guard, {what} ({name}) not started. {refusal(why, m)} Tell Rik or free that first; do not retry "
-              "in a loop. Only on Rik's yes, add '# guard-ok: <why>' to the command.", file=sys.stderr)
+        print(f"Machine guard, {what} ({name}) not started. {refusal(why, m)} Do not retry in a loop: tell Rik, or "
+              "start `guard.py wait-for heavy` once with run_in_background and end the turn (it wakes you when heavy "
+              "jobs are admitted again). Only Rik turns on the override (Disk Doctor, or `guard.py override 30m --why "
+              "\"<his words>\"`).", file=sys.stderr)
         return 2
     except Exception as err:
         print(f"machine guard hook skipped: {type(err).__name__}", file=sys.stderr)
@@ -479,6 +569,19 @@ def main() -> int:
     sp.add_argument("--json", action="store_true")
     sp.set_defaults(fn=cmd_stop_pid)
     sub.add_parser("hook").set_defaults(fn=cmd_hook)
+    w = sub.add_parser("wait-for")
+    w.add_argument("kind", choices=["job", "file", "mount", "heavy", "pid"])
+    w.add_argument("target", nargs="?")
+    w.add_argument("--until", choices=["start", "done", "gone"])
+    w.add_argument("--timeout", default="12h")
+    w.add_argument("--stable", default="")
+    w.set_defaults(fn=cmd_wait_for)
+    o = sub.add_parser("override")
+    o.add_argument("minutes", nargs="?")
+    o.add_argument("--why", default="")
+    o.add_argument("--json", action="store_true")
+    o.add_argument("--by", default="", help="who switched it (the app passes 'Rik in Disk Doctor')")
+    o.set_defaults(fn=cmd_override)
     a = ap.parse_args(argv)
     a.command = command
     return a.fn(a)

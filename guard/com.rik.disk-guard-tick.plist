@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Machine guard live tick (27 Nov 2026): every 20 s re-measure disk, swap, pressure, SanDisk, queue and waits (under 0.2 s), so the status line is never more than about 20 s old. No notifications, no cleanup.
+     Install: python3 disk_guard.py install -->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.rik.disk-guard-tick</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/usr/local/bin/python3</string>
+        <string>/Users/rik/Documents/rik-code/projects/disk-doctor/guard/disk_guard.py</string>
+        <string>tick</string>
+    </array>
+    <key>WorkingDirectory</key>
+    <string>/Users/rik/Documents/rik-code/projects/disk-doctor/guard</string>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PATH</key>
+        <string>/opt/homebrew/bin:/usr/local/bin:/Users/rik/.bun/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    </dict>
+    <key>StartInterval</key>
+    <integer>20</integer>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>StandardOutPath</key>
+    <string>/Users/rik/Library/Logs/disk-guard-tick.err</string>
+    <key>StandardErrorPath</key>
+    <string>/Users/rik/Library/Logs/disk-guard-tick.err</string>
+</dict>
+</plist>

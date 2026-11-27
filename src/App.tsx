@@ -7,6 +7,7 @@ import { RefusalLine } from "@/components/RefusalLine";
 import { DiskView } from "@/components/DiskView";
 import { MemoryView } from "@/components/MemoryView";
 import { PipelineView } from "@/components/PipelineView";
+import { NowView } from "@/components/NowView";
 
 export default function App() {
   const refreshStatus = useApp((s) => s.refreshStatus);
@@ -58,7 +59,7 @@ export default function App() {
       <Toolbar />
       <RefusalLine />
       <main className="min-h-0 flex-1 overflow-hidden">
-        {tab === "disk" ? <DiskView /> : tab === "pipeline" ? <PipelineView /> : <MemoryView />}
+        {tab === "now" ? <NowView /> : tab === "disk" ? <DiskView /> : tab === "pipeline" ? <PipelineView /> : <MemoryView />}
       </main>
     </div>
   );

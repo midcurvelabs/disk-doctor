@@ -56,6 +56,8 @@ pub fn run() {
             commands::guard_config,
             commands::guard_set_config,
             commands::guard_stop,
+            commands::guard_override,
+            commands::guard_policy,
             commands::scan_all,
             commands::scan_one,
             commands::clean,
