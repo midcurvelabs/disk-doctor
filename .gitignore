@@ -39,3 +39,4 @@ src-tauri/.cargo
 
 # Prototype renders (the HTML next to them is the spec)
 docs/prototypes/*.png
+docs/prototypes/installed/
