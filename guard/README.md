@@ -150,6 +150,19 @@ Never in any tier: `~/.cache/hyperframes/history` (Studio version history), a pr
 
 `--status` shows whether it is paused. `--dry-run` does everything except eject. The remote (Colab) queue class is not paused. If the holder process dies, the pause lifts by itself. Tested only with a test queue and `--dry-run`; a real eject has not been run.
 
+## Unplug and replug (27 Nov 2026)
+
+`/unplug` and `/replug` (skills in the vault, `.agents/skills/`) run `sandisk_unplug.py`:
+
+| Command | Does |
+|---|---|
+| `sandisk_unplug.py plan` | What uses the drive: processes with open files on it or naming it in their command, render queue jobs (a `gmp` label counts as needing the drive), and the Claude session above each one. A job started in a Terminal tab gets a guessed owner from a live session title (EP41, S5, LF10), marked "guess". |
+| `sandisk_unplug.py unplug` | Writes a manifest to `<state>/unplug/` (mode 600, tokens redacted), sends SIGTERM (children first; GUI apps get a normal Quit), then runs `sandisk-eject`. Exit 3: a render on the drive is running (`--stop-renders` on Rik's yes). Exit 4: a protected Studio holds it (`--include-protected` on Rik's yes). Never a force kill. `--dry-run` stops nothing. |
+| `sandisk_unplug.py replug` | Waits up to 60 s for the mount, `sandisk-eject --resume`, reopens quit apps with their files, prints one message per dependent session (`--json` for the skill, which sends them). |
+| `sandisk_unplug.py last` | The latest manifest. |
+
+`sandisk-eject` takes `SANDISK_EJECT_SLOT_WAIT=<s>` (unplug sets 8): it waits that long for the queue slots, then leaves the busy ones in line at the front, so a render that does not touch the drive keeps running and the pause gets its slot next. Without it, the eject waited for every running render, and for the memory guard too. Tested 27 Nov on a throwaway queue: the pending slot requests are dropped on the failure path, no leftover holds.
+
 ## Install, remove, test
 
 ```bash

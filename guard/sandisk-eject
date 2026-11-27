@@ -35,6 +35,7 @@ resume() {
     local n=0; while alive "$p" && [ $n -lt 25 ]; do sleep 0.2; n=$((n + 1)); done
   fi
   rm -f "$HOLDER"
+  for p in ${pids[*]:-}; do kill "$p" 2>/dev/null; done   # slot requests still waiting in line (SANDISK_EJECT_SLOT_WAIT)
   RENDER_QUEUE_DIR="$Q" bash "$RQ" clear >/dev/null 2>&1
   refresh
 }
@@ -89,7 +90,20 @@ take() {  # take <class>: front of the line, no load guard, no settle wait, no d
 }
 take heavy
 i=0; while [ $i -lt "$SLOTS" ]; do take motion; i=$((i + 1)); done
-for p in "${pids[@]}"; do wait "$p" || { echo "sandisk-eject: could not take a queue slot, nothing ejected" >&2; exit 1; }; done
+if [ -n "${SANDISK_EJECT_SLOT_WAIT:-}" ]; then
+  # sandisk_unplug.py (27 Nov 2026): do not wait for a running render that does not touch the drive. Slots still busy
+  # after this many seconds stay queued at the front of the line, so they go to the holder the moment they free up.
+  n=0; while [ $n -lt $((SANDISK_EJECT_SLOT_WAIT * 5)) ]; do
+    busy=0; for p in "${pids[@]}"; do kill -0 "$p" 2>/dev/null && busy=1; done
+    [ $busy = 0 ] && break; sleep 0.2; n=$((n + 1))
+  done
+  for p in "${pids[@]}"; do
+    if ! kill -0 "$p" 2>/dev/null; then wait "$p" || { echo "sandisk-eject: could not take a queue slot, nothing ejected" >&2; exit 1; }; fi
+  done
+  [ $busy = 1 ] && echo "sandisk-eject: a running render keeps its slot; the pause takes it next, ahead of every waiting job"
+else
+  for p in "${pids[@]}"; do wait "$p" || { echo "sandisk-eject: could not take a queue slot, nothing ejected" >&2; exit 1; }; done
+fi
 echo "sandisk-eject: queue paused"
 refresh
 
