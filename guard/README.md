@@ -117,6 +117,7 @@ bash ~/Documents/rik-code/projects/disk-doctor/install-app.sh
 
 It asks the guard first, runs the Rust tests, builds the release app, quits the running Disk Doctor, moves the old copy to the Trash and opens the new one. `--when-queue-empty` waits for the render queue first; `--build-only` leaves `/Applications` alone.
 
+- **After a reinstall, macOS asks once: "Disk Doctor would like to access files in your Documents folder".** Press Allow. The guard lives in `~/Documents`, and each local build is signed afresh, so the old permission does not carry over. Until it is answered, every guard call from the app waits: the limits stay on "Reading the limits" and a scan never finishes (seen 26 Nov 2026). The prompt can sit behind a full-screen app.
 - **Other pieces that changed with this merge:** `clip-desk/render_queue.sh` calls `queue-prune` (live as soon as the file is saved; running jobs keep the copy they started with), and `storage-cleanup/tier1.sh` is a stub.
 
 ## Cleanup tiers
