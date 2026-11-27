@@ -75,10 +75,15 @@ pub fn disk_status() -> disk::DiskStatus {
     disk::status()
 }
 
+/// Scans the guard's catalog. With `ids`, only those categories (the window scans the slow
+/// script categories in a second call so the rest shows first); without, all of them.
 #[tauri::command]
-pub async fn scan_all() -> Result<Vec<Value>, String> {
-    blocking(|| {
-        let doc = guard::run_json("disk_guard.py", &["catalog", "--json"], None)?;
+pub async fn scan_all(ids: Option<Vec<String>>) -> Result<Vec<Value>, String> {
+    blocking(move || {
+        let ids = ids.unwrap_or_default();
+        let mut args: Vec<&str> = vec!["catalog", "--json"];
+        args.extend(ids.iter().map(String::as_str));
+        let doc = guard::run_json("disk_guard.py", &args, None)?;
         doc.get("categories")
             .and_then(Value::as_array)
             .cloned()

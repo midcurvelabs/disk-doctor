@@ -36,3 +36,6 @@ src-tauri/.cargo
 .env
 .env.*
 !.env.example
+
+# Prototype renders (the HTML next to them is the spec)
+docs/prototypes/*.png

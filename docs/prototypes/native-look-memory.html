@@ -1,0 +1,386 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Disk Doctor, native look: Memory tab</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  /* Prototype of the native look. Same tokens and class names the app will use.
+     Light and dark are shown side by side here; in the app they follow the system. */
+  * { box-sizing: border-box; }
+  html, body { margin: 0; }
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui, sans-serif;
+    font-size: 13px;
+    line-height: 1.3;
+    -webkit-font-smoothing: antialiased;
+    background: linear-gradient(135deg, #c9d6e8 0%, #e6d9e6 45%, #f1dcc9 100%);
+    padding: 28px 28px 40px;
+    min-height: 100vh;
+  }
+  .stage { display: flex; gap: 36px; justify-content: center; align-items: flex-start; }
+  .col > .cap { font-size: 12px; font-weight: 600; color: rgba(0,0,0,.55); margin: 0 0 10px 6px; }
+
+  .win.light {
+    --win: #f4f4f6;
+    --bar: rgba(244,244,246,.86);
+    --group: #ffffff;
+    --group-line: rgba(0,0,0,.07);
+    --label: rgba(0,0,0,.88);
+    --label2: rgba(0,0,0,.52);
+    --label3: rgba(0,0,0,.30);
+    --sep: rgba(0,0,0,.09);
+    --fill: rgba(0,0,0,.065);
+    --fill-strong: rgba(0,0,0,.10);
+    --field: #ffffff;
+    --field-line: rgba(0,0,0,.14);
+    --seg-on: #ffffff;
+    --accent: #007aff;
+    --green: #34c759;
+    --orange: #ff9500;
+    --red: #ff3b30;
+    --blue: #007aff;
+    --purple: #af52de;
+    --pink: #ff2d55;
+    --teal: #30b0c7;
+    --yellow: #ffcc00;
+    --gray: #8e8e93;
+    --knob-shadow: 0 1px 2px rgba(0,0,0,.22), 0 0 0 .5px rgba(0,0,0,.06);
+    --win-shadow: 0 30px 60px rgba(30,40,70,.28), 0 0 0 .5px rgba(0,0,0,.18);
+  }
+  .win.dark {
+    --win: #1e1e20;
+    --bar: rgba(30,30,32,.86);
+    --group: rgba(255,255,255,.055);
+    --group-line: rgba(255,255,255,.06);
+    --label: rgba(255,255,255,.90);
+    --label2: rgba(235,235,245,.56);
+    --label3: rgba(235,235,245,.30);
+    --sep: rgba(255,255,255,.09);
+    --fill: rgba(255,255,255,.09);
+    --fill-strong: rgba(255,255,255,.15);
+    --field: rgba(255,255,255,.07);
+    --field-line: rgba(255,255,255,.12);
+    --seg-on: rgba(255,255,255,.20);
+    --accent: #0a84ff;
+    --green: #30d158;
+    --orange: #ff9f0a;
+    --red: #ff453a;
+    --blue: #0a84ff;
+    --purple: #bf5af2;
+    --pink: #ff375f;
+    --teal: #40c8e0;
+    --yellow: #ffd60a;
+    --gray: #8e8e93;
+    --knob-shadow: 0 1px 2px rgba(0,0,0,.45);
+    --win-shadow: 0 30px 60px rgba(10,10,25,.5), 0 0 0 .5px rgba(0,0,0,.6), inset 0 0 0 1px rgba(255,255,255,.10);
+  }
+
+  .win {
+    width: 480px;
+    height: 640px;
+    border-radius: 16px;
+    background: var(--win);
+    color: var(--label);
+    box-shadow: var(--win-shadow);
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+    position: relative;
+  }
+  body.full .win { height: auto; }
+  body.full .scroll { overflow: visible; }
+
+  .num { font-variant-numeric: tabular-nums; }
+
+  /* Toolbar: traffic lights, centred tab picker, one action per tab */
+  .toolbar {
+    height: 52px; flex: none;
+    display: grid; grid-template-columns: 1fr auto 1fr; align-items: center;
+    padding: 0 12px 0 16px;
+    background: var(--bar);
+    border-bottom: .5px solid var(--sep);
+  }
+  .lights { display: flex; gap: 8px; }
+  .lights i { width: 12px; height: 12px; border-radius: 50%; display: block; box-shadow: inset 0 0 0 .5px rgba(0,0,0,.15); }
+  .lights i:nth-child(1) { background: #ff5f57; }
+  .lights i:nth-child(2) { background: #febc2e; }
+  .lights i:nth-child(3) { background: #28c840; }
+  .seg { display: inline-flex; padding: 2px; border-radius: 999px; background: var(--fill); }
+  .seg span {
+    min-width: 74px; height: 26px; padding: 0 14px; border-radius: 999px;
+    display: inline-flex; align-items: center; justify-content: center;
+    font-size: 13px; font-weight: 500; color: var(--label2);
+  }
+  .seg span.on { background: var(--seg-on); color: var(--label); font-weight: 600; box-shadow: var(--knob-shadow); }
+  .tools { display: flex; justify-content: flex-end; gap: 6px; }
+  .iconbtn {
+    width: 30px; height: 30px; border-radius: 50%; background: var(--fill);
+    display: inline-flex; align-items: center; justify-content: center; color: var(--label2);
+  }
+  svg { display: block; }
+
+  .scroll { flex: 1; overflow-y: auto; padding: 10px 16px 22px; }
+  .scroll::-webkit-scrollbar { width: 0; }
+
+  /* Status line under the toolbar */
+  .status { display: flex; justify-content: space-between; align-items: center; font-size: 11px; color: var(--label2); padding: 2px 4px 10px; }
+  .link { color: var(--accent); display: inline-flex; align-items: center; gap: 3px; }
+
+  /* Refusal banner (shown on every tab while the guard refuses heavy jobs) */
+  .banner {
+    display: flex; gap: 8px; align-items: flex-start;
+    margin: 0 0 12px; padding: 9px 12px; border-radius: 12px;
+    background: color-mix(in srgb, var(--orange) 14%, transparent);
+    font-size: 12px; color: var(--label);
+  }
+  .banner svg { color: var(--orange); flex: none; margin-top: 1px; }
+  .banner b { font-weight: 600; }
+
+  /* Gauges */
+  .gauges { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+  .gauge { background: var(--group); border: .5px solid var(--group-line); border-radius: 12px; padding: 11px 12px 12px; }
+  .gauge .k { font-size: 11px; color: var(--label2); }
+  .gauge .v { font-size: 26px; font-weight: 600; letter-spacing: -.02em; line-height: 1.15; margin-top: 2px; display: flex; align-items: baseline; gap: 5px; }
+  .gauge .v small { font-size: 13px; font-weight: 500; color: var(--label2); letter-spacing: 0; }
+  .gauge .s { font-size: 11px; color: var(--label2); margin-top: 1px; }
+  .level { height: 6px; border-radius: 3px; background: var(--fill); margin-top: 9px; overflow: hidden; }
+  .level i { display: block; height: 100%; border-radius: 3px; background: var(--green); }
+  .dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; flex: none; }
+  .gauge .v .dot { width: 10px; height: 10px; align-self: center; margin-right: 2px; }
+
+  /* Section header and footer, as in System Settings */
+  .head { padding: 20px 4px 7px; }
+  .head h2 { font-size: 13px; font-weight: 600; margin: 0; }
+  .head p { font-size: 11px; color: var(--label2); margin: 1px 0 0; }
+  .foot { font-size: 11px; color: var(--label2); padding: 6px 12px 0; }
+
+  /* Grouped inset list */
+  .group { background: var(--group); border: .5px solid var(--group-line); border-radius: 12px; overflow: hidden; }
+  .r { display: flex; align-items: center; gap: 10px; min-height: 36px; padding: 7px 12px; position: relative; }
+  .r + .r::before { content: ""; position: absolute; left: 12px; right: 0; top: 0; border-top: .5px solid var(--sep); }
+  .r .main { flex: 1; min-width: 0; }
+  .r .t { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .r .sub { font-size: 11px; color: var(--label2); margin-top: 1px; }
+  .r .sub.wrap { white-space: normal; }
+  .r .val { color: var(--label2); flex: none; text-align: right; }
+  .ports { color: var(--label2); font-size: 12px; margin-left: 4px; }
+
+  /* Memory per group: stacked bar plus a compact table */
+  .stack { display: flex; gap: 2px; height: 10px; margin: 12px 12px 4px; }
+  .stack i { display: block; height: 100%; border-radius: 2px; }
+  .stack i:first-child { border-radius: 5px 2px 2px 5px; }
+  .stack i:last-child { border-radius: 2px 5px 5px 2px; }
+  .cols { display: grid; grid-template-columns: 1fr 58px 58px 40px; gap: 8px; align-items: center; }
+  .colhead { font-size: 11px; color: var(--label2); padding: 6px 12px 4px; }
+  .colhead span:not(:first-child), .cols .n { text-align: right; }
+  .r.cols { min-height: 30px; padding: 5px 12px; }
+  .r.cols .name { display: flex; align-items: center; gap: 8px; min-width: 0; }
+  .r.cols .name span:last-child { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .r.cols .n.dim { color: var(--label2); }
+
+  .state { display: inline-flex; align-items: center; gap: 5px; }
+  .state .dot { width: 7px; height: 7px; }
+
+  /* Controls */
+  .btn {
+    height: 22px; padding: 0 10px; border-radius: 7px; border: 0;
+    background: var(--fill-strong); color: var(--label); font: inherit; font-size: 12px; font-weight: 500;
+    display: inline-flex; align-items: center; flex: none;
+  }
+  .btn.off { opacity: .4; }
+  .btn.danger { background: var(--red); color: #fff; }
+  .btn.plain { background: transparent; color: var(--label2); }
+  .confirm { display: flex; align-items: center; gap: 6px; margin-top: 7px; font-size: 12px; color: var(--label2); }
+
+  .numfield { display: inline-flex; align-items: center; gap: 5px; flex: none; }
+  .numfield .f {
+    width: 50px; height: 22px; border-radius: 6px; background: var(--field);
+    box-shadow: inset 0 0 0 .5px var(--field-line), inset 0 .5px 1px rgba(0,0,0,.06);
+    text-align: right; padding: 0 7px; line-height: 22px;
+  }
+  .numfield .stepper {
+    width: 15px; height: 22px; border-radius: 5px; background: var(--fill-strong); color: var(--label);
+    display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 2px;
+  }
+  .numfield .u { width: 20px; color: var(--label2); font-size: 12px; }
+  .popup {
+    height: 22px; padding: 0 5px 0 9px; border-radius: 6px; background: var(--fill-strong);
+    display: inline-flex; align-items: center; gap: 6px; font-size: 13px; flex: none;
+  }
+  .popup em { width: 14px; height: 14px; border-radius: 4px; background: var(--accent); color: #fff; display: inline-flex; align-items: center; justify-content: center; }
+
+  .switch { position: relative; width: 36px; height: 20px; flex: none; }
+  .switch input { position: absolute; inset: 0; opacity: 0; margin: 0; }
+  .switch i { position: absolute; inset: 0; border-radius: 999px; background: var(--fill-strong); transition: background .15s; }
+  .switch i::after {
+    content: ""; position: absolute; top: 2px; left: 2px; width: 22px; height: 16px; border-radius: 999px;
+    background: #fff; box-shadow: 0 1px 2px rgba(0,0,0,.3); transition: transform .15s;
+  }
+  .switch input:checked + i { background: var(--accent); }
+  .switch input:checked + i::after { transform: translateX(10px); }
+
+  .note { max-width: 996px; margin: 22px auto 0; font-size: 12px; color: rgba(0,0,0,.6); }
+</style>
+</head>
+<body>
+
+<div class="stage">
+  <div class="col"><div class="cap">Light</div><div class="win light"></div></div>
+  <div class="col"><div class="cap">Dark</div><div class="win dark"></div></div>
+</div>
+<p class="note">Prototype with this Mac's numbers from 26 Nov, 21:17. The banner is shown as a sample: it appears only while the guard refuses heavy jobs. In the app the window background is real macOS vibrancy and the traffic lights are the system's.</p>
+
+<template id="memory">
+  <div class="toolbar">
+    <div class="lights"><i></i><i></i><i></i></div>
+    <div class="seg"><span>Disk</span><span>Pipeline</span><span class="on">Memory</span></div>
+    <div class="tools">
+      <span class="iconbtn" title="Refresh">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>
+      </span>
+    </div>
+  </div>
+
+  <div class="scroll">
+    <div class="status">
+      <span class="num">Updated 21:17</span>
+      <span class="link">Activity Monitor
+        <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M7 17 17 7"/><path d="M8 7h9v9"/></svg>
+      </span>
+    </div>
+
+    <div class="banner">
+      <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 8v4.5"/><path d="M12 16h.01"/></svg>
+      <span class="num"><b>Heavy jobs are being refused:</b> swap 8.6 GB over 8. Stop first: close tabs in or quit Dia, 2.8 GB.</span>
+    </div>
+
+    <div class="gauges">
+      <div class="gauge">
+        <div class="k">Swap used</div>
+        <div class="v num">4.5 <small>of 8 GB</small></div>
+        <div class="level"><i style="width:56%"></i></div>
+      </div>
+      <div class="gauge">
+        <div class="k">Memory pressure</div>
+        <div class="v"><span class="dot" style="background:var(--green)"></span>Normal</div>
+        <div class="s num" style="margin-top:7px">51% free of 16 GB RAM</div>
+      </div>
+    </div>
+
+    <div class="head"><h2>Memory per group</h2><p>Footprint is what the group costs. In RAM is what is resident now.</p></div>
+    <div class="group">
+      <div class="stack">
+        <i style="flex:6.9;background:var(--gray)"></i>
+        <i style="flex:6.0;background:var(--orange)"></i>
+        <i style="flex:3.9;background:var(--blue)"></i>
+        <i style="flex:3.2;background:var(--yellow)"></i>
+        <i style="flex:1.1;background:var(--green)"></i>
+        <i style="flex:0.7;background:var(--purple)"></i>
+        <i style="flex:0.5;background:var(--pink)"></i>
+      </div>
+      <div class="cols colhead"><span></span><span>Footprint</span><span>In RAM</span><span>Procs</span></div>
+      <div class="r cols"><div class="name"><span class="dot" style="background:var(--gray)"></span><span>everything else</span></div><span class="n num">6.9 GB</span><span class="n dim num">3.2 GB</span><span class="n dim num">481</span></div>
+      <div class="r cols"><div class="name"><span class="dot" style="background:var(--orange)"></span><span>Claude sessions and their tool servers</span></div><span class="n num">6.0 GB</span><span class="n dim num">3.4 GB</span><span class="n dim num">75</span></div>
+      <div class="r cols"><div class="name"><span class="dot" style="background:var(--blue)"></span><span>web browsers</span></div><span class="n num">3.9 GB</span><span class="n dim num">1.5 GB</span><span class="n dim num">43</span></div>
+      <div class="r cols"><div class="name"><span class="dot" style="background:var(--yellow)"></span><span>Claude desktop app</span></div><span class="n num">3.2 GB</span><span class="n dim num">1.1 GB</span><span class="n dim num">54</span></div>
+      <div class="r cols"><div class="name"><span class="dot" style="background:var(--green)"></span><span>renders, ffmpeg and builds</span></div><span class="n num">1.1 GB</span><span class="n dim num">1.1 GB</span><span class="n dim num">8</span></div>
+      <div class="r cols"><div class="name"><span class="dot" style="background:var(--purple)"></span><span>dev and Studio servers</span></div><span class="n num">0.7 GB</span><span class="n dim num">0.2 GB</span><span class="n dim num">6</span></div>
+      <div class="r cols"><div class="name"><span class="dot" style="background:var(--pink)"></span><span>headless browsers</span></div><span class="n num">0.5 GB</span><span class="n dim num">1.2 GB</span><span class="n dim num">15</span></div>
+    </div>
+
+    <div class="head"><h2>Biggest other apps</h2><p>Apps outside the groups above.</p></div>
+    <div class="group">
+      <div class="r"><div class="main t">Dia</div><span class="val num">2.9 GB</span></div>
+      <div class="r"><div class="main t">Telegram</div><span class="val num">0.6 GB</span></div>
+      <div class="r"><div class="main t">NordVPN</div><span class="val num">0.4 GB</span></div>
+      <div class="r"><div class="main t">FluidVoice</div><span class="val num">0.1 GB</span></div>
+    </div>
+
+    <div class="head"><h2>Live Claude sessions <span class="num" style="color:var(--label2);font-weight:500">8</span></h2></div>
+    <div class="group">
+      <div class="r"><div class="main"><div class="t">LF10 long-form: build in HyperFrames Studio</div><div class="sub num"><span class="state"><span class="dot" style="background:var(--orange)"></span>IDLE</span> · quiet 42 min</div></div><span class="val num">0.6 GB</span></div>
+      <div class="r"><div class="main"><div class="t">LF10 Studio: build beats, Desk round, HLG final</div><div class="sub num"><span class="state"><span class="dot" style="background:var(--green)"></span>active</span> · quiet 2 min</div></div><span class="val num">0.6 GB</span></div>
+      <div class="r"><div class="main"><div class="t">GMP EP41 build session 8: apply all fixes, round r1b</div><div class="sub num"><span class="state"><span class="dot" style="background:var(--blue)"></span>busy with a render</span> · quiet 1 min</div></div><span class="val num">0.6 GB</span></div>
+      <div class="r"><div class="main"><div class="t">Vibe Edit round 2: video wall and new design</div><div class="sub num"><span class="state"><span class="dot" style="background:var(--green)"></span>active</span> · quiet 1 min</div></div><span class="val num">1.6 GB</span></div>
+      <div class="r"><div class="main"><div class="t">LF11 long-form: build in HyperFrames Studio</div><div class="sub num"><span class="state"><span class="dot" style="background:var(--green)"></span>active</span> · quiet 1 min</div></div><span class="val num">0.6 GB</span></div>
+      <div class="r"><div class="main"><div class="t">Disk Doctor: Apple-native redesign</div><div class="sub num"><span class="state"><span class="dot" style="background:var(--green)"></span>active</span> · quiet 0 min</div></div><span class="val num">0.4 GB</span></div>
+      <div class="r"><div class="main"><div class="t">Batch 13: last fixes, renders, critic, render round</div><div class="sub num"><span class="state"><span class="dot" style="background:var(--blue)"></span>busy with a render</span> · quiet 0 min</div></div><span class="val num">0.6 GB</span></div>
+      <div class="r"><div class="main"><div class="t">Merge the machine guard into Disk Doctor</div><div class="sub num"><span class="state"><span class="dot" style="background:var(--green)"></span>active</span> · quiet 0 min</div></div><span class="val num">0.6 GB</span></div>
+    </div>
+    <div class="foot">Longest quiet first. Archive a finished session in Claude.</div>
+
+    <div class="head"><h2>Background processes <span class="num" style="color:var(--label2);font-weight:500">3</span></h2><p>Dev servers, Studios and headless browsers. You stop one tree at a time.</p></div>
+    <div class="group">
+      <div class="r">
+        <div class="main">
+          <div class="t">npm run dev<span class="ports num">:3052</span></div>
+          <div class="sub num">vibeedit.fun · 1.4 h old · 5 processes · 0.5 GB</div>
+          <div class="sub wrap">owner: no Claude session recorded</div>
+          <div class="sub wrap">in use: something is connected to it</div>
+        </div>
+        <span class="btn off">Stop</span>
+      </div>
+      <div class="r">
+        <div class="main">
+          <div class="t">headless browser</div>
+          <div class="sub num">vibeedit.fun · 3 min old · 4 processes · 0.2 GB</div>
+          <div class="sub wrap">owner: session 'Vibe Edit round 2: video wall and new design' (running)</div>
+          <div class="sub wrap">left alone (quiet 0.0 h as seen by the guard)</div>
+        </div>
+        <span class="btn">Stop</span>
+      </div>
+      <div class="r">
+        <div class="main">
+          <div class="t">next-server<span class="ports num">:3100</span></div>
+          <div class="sub num">clip-desk · 2.6 h old · 1 process · 0.2 GB</div>
+          <div class="sub wrap">owner: session 'Clip Desk board' (ended)</div>
+          <div class="sub wrap">unused: its session ended and nothing is connected</div>
+          <div class="confirm">Stop this one tree? <span class="btn danger">Stop</span><span class="btn plain">Cancel</span></div>
+        </div>
+      </div>
+    </div>
+
+    <div class="head"><h2>Limits</h2><p>Written to the guard's config. A change applies at once.</p></div>
+    <div class="group">
+      <div class="r"><div class="main"><div class="t">Swap limit</div><div class="sub wrap num">Heavy jobs are refused above this. Range 1 to 64.</div></div>
+        <span class="numfield"><span class="f num">8</span><span class="stepper"><svg width="7" height="4" viewBox="0 0 8 5"><path d="M1 4l3-3 3 3" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg><svg width="7" height="4" viewBox="0 0 8 5"><path d="M1 1l3 3 3-3" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg></span><span class="u">GB</span></span></div>
+      <div class="r"><div class="main"><div class="t">Low disk line</div><div class="sub wrap num">Warns and cleans by itself under this free space. Range 5 to 400.</div></div>
+        <span class="numfield"><span class="f num">25</span><span class="stepper"><svg width="7" height="4" viewBox="0 0 8 5"><path d="M1 4l3-3 3 3" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg><svg width="7" height="4" viewBox="0 0 8 5"><path d="M1 1l3 3 3-3" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg></span><span class="u">GB</span></span></div>
+      <div class="r"><div class="main"><div class="t">Critical disk</div><div class="sub wrap num">Under this the guard raises the alarm. Range 1 to 100.</div></div>
+        <span class="numfield"><span class="f num">8</span><span class="stepper"><svg width="7" height="4" viewBox="0 0 8 5"><path d="M1 4l3-3 3 3" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg><svg width="7" height="4" viewBox="0 0 8 5"><path d="M1 1l3 3 3-3" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg></span><span class="u">GB</span></span></div>
+      <div class="r"><div class="main"><div class="t">Heavy job needs free</div><div class="sub wrap num">No heavy job starts under this. Range 0 to 100.</div></div>
+        <span class="numfield"><span class="f num">8</span><span class="stepper"><svg width="7" height="4" viewBox="0 0 8 5"><path d="M1 4l3-3 3 3" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg><svg width="7" height="4" viewBox="0 0 8 5"><path d="M1 1l3 3 3-3" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg></span><span class="u">GB</span></span></div>
+      <div class="r"><div class="main"><div class="t">Live sessions warning</div><div class="sub wrap num">Warn above this many live Claude sessions. Range 1 to 50.</div></div>
+        <span class="numfield"><span class="f num">10</span><span class="stepper"><svg width="7" height="4" viewBox="0 0 8 5"><path d="M1 4l3-3 3 3" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg><svg width="7" height="4" viewBox="0 0 8 5"><path d="M1 1l3 3 3-3" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg></span><span class="u"></span></span></div>
+      <div class="r"><div class="main"><div class="t">Refuse heavy jobs at pressure</div><div class="sub wrap">The memory pressure level that blocks a heavy start.</div></div>
+        <span class="popup">critical only<em><svg width="8" height="10" viewBox="0 0 8 11"><path d="M1.5 4 4 1.5 6.5 4M1.5 7 4 9.5 6.5 7" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg></em></span></div>
+    </div>
+
+    <div class="head"><h2>Cleans by itself under <span class="num">25</span> GB free</h2><p>Groups the guard may empty without asking. Your button presses never change this.</p></div>
+    <div class="group">
+      <label class="r"><div class="main"><div class="t">Video engine scratch</div><div class="sub wrap">Rebuilds itself on the next render or check. No download.</div></div><span class="switch"><input type="checkbox" checked><i></i></span></label>
+      <label class="r"><div class="main"><div class="t">Package caches</div><div class="sub wrap">Downloads again on the next install, needs network.</div></div><span class="switch"><input type="checkbox"><i></i></span></label>
+      <label class="r"><div class="main"><div class="t">Xcode and native build output</div><div class="sub wrap">Rebuilds on the next build (a clean build is slow).</div></div><span class="switch"><input type="checkbox"><i></i></span></label>
+      <label class="r"><div class="main"><div class="t">App caches</div><div class="sub wrap">Web and app caches; each is skipped while its app is open.</div></div><span class="switch"><input type="checkbox" checked><i></i></span></label>
+      <label class="r"><div class="main"><div class="t">iCloud Drive download cache</div><div class="sub wrap">Copies of iCloud Drive files, only while sync is caught up. They download again when opened.</div></div><span class="switch"><input type="checkbox" checked><i></i></span></label>
+      <label class="r"><div class="main"><div class="t">Superseded render versions</div><div class="sub wrap">NOT rebuildable cheaply. prune_renders.sh: keeps the newest version in projects that have a final.</div></div><span class="switch"><input type="checkbox"><i></i></span></label>
+      <label class="r"><div class="main"><div class="t">Delivered shorts' cut files</div><div class="sub wrap">Regenerable from the take. deliver_cleanup.py moves the cut key with the cut.</div></div><span class="switch"><input type="checkbox"><i></i></span></label>
+    </div>
+
+    <div class="head"><h2>Stops by itself while memory is over the limit</h2><p>Kinds of background process the guard may stop without asking.</p></div>
+    <div class="group">
+      <label class="r"><div class="main"><div class="sub wrap" style="font-size:13px;color:var(--label);margin:0">headless browsers whose parent process is gone, older than 10 min, nothing connected to them</div></div><span class="switch"><input type="checkbox"><i></i></span></label>
+      <label class="r"><div class="main"><div class="sub wrap" style="font-size:13px;color:var(--label);margin:0">dev and Studio servers whose Claude session is archived, or has no process and the server has been quiet for ended_quiet_min</div></div><span class="switch"><input type="checkbox"><i></i></span></label>
+      <label class="r"><div class="main"><div class="sub wrap" style="font-size:13px;color:var(--label);margin:0">dev and Studio servers with no outside connection and almost no CPU for idle_hours, as seen by the guard</div></div><span class="switch"><input type="checkbox"><i></i></span></label>
+    </div>
+  </div>
+</template>
+
+<script>
+  if (location.hash === "#full") document.body.classList.add("full");
+  var tpl = document.getElementById("memory");
+  document.querySelectorAll(".win").forEach(function (w) { w.appendChild(tpl.content.cloneNode(true)); });
+</script>
+</body>
+</html>

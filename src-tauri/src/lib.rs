@@ -35,6 +35,15 @@ fn tray_title(status: Option<&serde_json::Value>, fallback_gb: f64) -> String {
     title
 }
 
+/// Shows the main window and brings it to the front.
+fn show_main(app: &tauri::AppHandle) {
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.show();
+        let _ = w.unminimize();
+        let _ = w.set_focus();
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -77,12 +86,7 @@ pub fn run() {
                 .menu(&menu)
                 .show_menu_on_left_click(false)
                 .on_menu_event(|app, event| match event.id.as_ref() {
-                    "show" => {
-                        if let Some(w) = app.get_webview_window("main") {
-                            let _ = w.show();
-                            let _ = w.set_focus();
-                        }
-                    }
+                    "show" => show_main(app),
                     "scan" => {
                         if let Some(w) = app.get_webview_window("main") {
                             let _ = w.emit("trigger-scan", ());
@@ -148,8 +152,18 @@ pub fn run() {
                 api.prevent_close();
             }
         })
-        .run(tauri::generate_context!())
-        .expect("error while running disk-doctor");
+        .build(tauri::generate_context!())
+        .expect("error while building disk-doctor")
+        .run(|_app, _event| {
+            // Opening the app again while it runs (Spotlight, Finder, `open -a`) shows the
+            // window. Before this only the menu bar item could open it.
+            #[cfg(target_os = "macos")]
+            {
+                if let tauri::RunEvent::Reopen { .. } = _event {
+                    show_main(_app);
+                }
+            }
+        });
 }
 
 #[cfg(test)]

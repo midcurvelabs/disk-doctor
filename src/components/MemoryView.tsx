@@ -1,18 +1,19 @@
 import { useEffect, useState } from "react";
-import { Activity, AlertCircle, RefreshCw } from "lucide-react";
+import { ArrowUpRight } from "lucide-react";
 import { useApp } from "@/store";
 import { api, GuardBackground, GuardGroupId, GuardSession, GuardStatus } from "@/lib/api";
 import { LimitsPanel } from "@/components/Limits";
+import { DOCUMENTS_HINT, Dot, Group, Notice, Section, Waiting } from "@/components/ui";
 
-/** Names from the guard's machine.GROUPS. */
-const GROUP_NAMES: Record<GuardGroupId, string> = {
-  claude: "Claude sessions and their tool servers",
-  "claude-app": "Claude desktop app",
-  server: "dev and Studio servers",
-  headless: "headless browsers",
-  render: "renders, ffmpeg and builds",
-  browser: "web browsers",
-  other: "everything else",
+/** Names from the guard's machine.GROUPS, with the colour each group has in the bar. */
+const GROUPS: Record<GuardGroupId, { name: string; color: string }> = {
+  claude: { name: "Claude sessions and their tool servers", color: "orange" },
+  "claude-app": { name: "Claude desktop app", color: "yellow" },
+  server: { name: "dev and Studio servers", color: "purple" },
+  headless: { name: "headless browsers", color: "pink" },
+  render: { name: "renders, ffmpeg and builds", color: "green" },
+  browser: { name: "web browsers", color: "blue" },
+  other: { name: "everything else", color: "gray" },
 };
 
 const gb = (n: number | undefined) => (n === undefined ? "n/a" : n.toFixed(1));
@@ -29,66 +30,72 @@ function span(h: number): string {
   return `${Math.round(h / 24)} d`;
 }
 
-function Heading({ title, sub }: { title: string; sub?: string }) {
-  return (
-    <div className="px-4 pb-1.5 pt-4">
-      <div className="text-[12px] font-medium text-fg">{title}</div>
-      {sub && <div className="text-[11px] text-fg-3">{sub}</div>}
-    </div>
-  );
-}
-
-function Tile({ label, value, sub }: { label: string; value: string; sub?: string }) {
-  return (
-    <div className="rounded-lg bg-surface px-3 py-2">
-      <div className="text-[10px] uppercase tracking-wide text-fg-3">{label}</div>
-      <div className="tabular text-[15px] font-medium text-fg">{value}</div>
-      {sub && <div className="tabular text-[10.5px] text-fg-3">{sub}</div>}
-    </div>
-  );
-}
-
-function Summary({ g }: { g: GuardStatus }) {
+function Gauges({ g }: { g: GuardStatus }) {
   const m = g.mem;
+  const share = g.swap_limit_gb > 0 ? m.swap_used_gb / g.swap_limit_gb : 0;
+  const swapColor = share >= 1 ? "red" : share >= 0.75 ? "orange" : "green";
+  const pressureColor = m.pressure >= 4 ? "red" : m.pressure >= 2 ? "orange" : "green";
   return (
-    <section className="grid grid-cols-2 gap-2 px-4 pt-1">
-      <Tile label="Swap used" value={`${gb(m.swap_used_gb)} of ${gb(g.swap_limit_gb)} GB`} sub="limit set below" />
-      <Tile label="Memory pressure" value={m.pressure_name} sub={`level ${m.pressure}`} />
-      <Tile label="Free memory" value={`${m.free_pct}%`} />
-      <Tile label="RAM" value={`${gb(m.ram_gb)} GB`} />
-    </section>
+    <div className="gauges">
+      <div className="gauge">
+        <div className="k">Swap used</div>
+        <div className="v num">
+          {gb(m.swap_used_gb)} <small>of {gb(g.swap_limit_gb).replace(/\.0$/, "")} GB</small>
+        </div>
+        <div className="level" role="meter" aria-label="Swap used against the limit" aria-valuenow={Math.round(share * 100)} aria-valuemin={0} aria-valuemax={100}>
+          <i style={{ width: `${Math.min(100, share * 100)}%`, background: `var(--${swapColor})` }} />
+        </div>
+      </div>
+      <div className="gauge">
+        <div className="k">Memory pressure</div>
+        <div className="v">
+          <Dot color={pressureColor} className="mr-0.5 size-2.5 self-center" />
+          <span className="capitalize">{m.pressure_name}</span>
+        </div>
+        <div className="s num mt-[7px]">
+          {m.free_pct}% free of {gb(m.ram_gb).replace(/\.0$/, "")} GB RAM
+        </div>
+      </div>
+    </div>
   );
 }
 
 function Groups({ g }: { g: GuardStatus }) {
   const groups = g.mem.groups;
   if (!groups) return null;
-  const rows = (Object.keys(GROUP_NAMES) as GuardGroupId[])
+  const rows = (Object.keys(GROUPS) as GuardGroupId[])
     .filter((id) => groups[id])
     .map((id) => ({ id, ...groups[id] }))
     .sort((a, b) => b.mem_gb - a.mem_gb);
   return (
-    <>
-      <Heading title="Memory per group" sub="Footprint is what the group costs. In RAM is what is resident now." />
-      <div className="card mx-3">
-        <div className="grid grid-cols-[1fr_62px_62px_44px] gap-2 px-3.5 pb-1 pt-2 text-[10px] uppercase tracking-wide text-fg-3">
-          <span>Group</span>
-          <span className="text-right">Footprint</span>
-          <span className="text-right">In RAM</span>
-          <span className="text-right">Procs</span>
+    <Section title="Memory per group" sub="Footprint is what the group costs. In RAM is what is resident now.">
+      <Group>
+        <div className="stack" aria-hidden>
+          {rows
+            .filter((r) => r.mem_gb > 0)
+            .map((r) => (
+              <i key={r.id} style={{ flex: r.mem_gb, background: `var(--${GROUPS[r.id].color})` }} title={GROUPS[r.id].name} />
+            ))}
+        </div>
+        <div className="cols colhead">
+          <span />
+          <span>Footprint</span>
+          <span>In RAM</span>
+          <span>Procs</span>
         </div>
         {rows.map((r) => (
-          <div key={r.id} className="row grid-cols-[1fr_62px_62px_44px] gap-2 text-[12px]">
-            <span className="min-w-0 truncate text-fg" title={GROUP_NAMES[r.id]}>
-              {GROUP_NAMES[r.id]}
-            </span>
-            <span className="tabular text-right font-mono text-fg">{gb(r.mem_gb)} GB</span>
-            <span className="tabular text-right font-mono text-fg-2">{gb(r.rss_gb)} GB</span>
-            <span className="tabular text-right font-mono text-fg-2">{r.count}</span>
+          <div key={r.id} className="r cols">
+            <div className="name" title={GROUPS[r.id].name}>
+              <Dot color={GROUPS[r.id].color} />
+              <span>{GROUPS[r.id].name}</span>
+            </div>
+            <span className="n num">{gb(r.mem_gb)} GB</span>
+            <span className="n num text-fg-2">{gb(r.rss_gb)} GB</span>
+            <span className="n num text-fg-2">{r.count}</span>
           </div>
         ))}
-      </div>
-    </>
+      </Group>
+    </Section>
   );
 }
 
@@ -96,49 +103,58 @@ function Apps({ g }: { g: GuardStatus }) {
   const apps = g.mem.apps ?? [];
   if (apps.length === 0) return null;
   return (
-    <>
-      <Heading title="Biggest other apps" sub="Apps outside the groups above." />
-      <div className="card mx-3">
+    <Section title="Biggest other apps" sub="Apps outside the groups above.">
+      <Group>
         {apps.map((a) => (
-          <div key={a.app} className="row grid-cols-[1fr_64px] gap-2 text-[12px]">
-            <span className="truncate text-fg">{a.app}</span>
-            <span className="tabular text-right font-mono text-fg">{gb(a.mem_gb)} GB</span>
+          <div key={a.app} className="r">
+            <div className="main t">{a.app}</div>
+            <span className="val num">{gb(a.mem_gb)} GB</span>
           </div>
         ))}
-      </div>
-    </>
+      </Group>
+    </Section>
   );
 }
 
-function sessionState(s: GuardSession): { label: string; cls: string } {
-  if (s.busy_render) return { label: "busy with a render", cls: "text-blue" };
-  if (s.idle) return { label: "IDLE", cls: "text-orange" };
-  return { label: "active", cls: "text-green" };
+function sessionState(s: GuardSession): { label: string; color: string } {
+  if (s.busy_render) return { label: "busy with a render", color: "blue" };
+  if (s.idle) return { label: "IDLE", color: "orange" };
+  return { label: "active", color: "green" };
 }
 
 function Sessions({ g }: { g: GuardStatus }) {
   const list = g.mem.sessions;
   if (!list) return null;
   return (
-    <>
-      <Heading title={`Live Claude sessions (${list.length})`} sub="Longest quiet first. Archive a finished session in Claude." />
-      <div className="card mx-3">
-        {list.length === 0 && <div className="px-3.5 py-2 text-[11.5px] text-fg-3">None running.</div>}
+    <Section
+      title="Live Claude sessions"
+      count={list.length}
+      footer="Longest quiet first. Archive a finished session in Claude."
+    >
+      <Group>
+        {list.length === 0 && <div className="r text-fg-2">None running.</div>}
         {list.map((s) => {
           const st = sessionState(s);
           return (
-            <div key={s.id} className="row grid-cols-[1fr_auto] gap-x-3 gap-y-0.5">
-              <div className="min-w-0 truncate text-[12px] text-fg" title={s.title}>
-                {s.title || s.id}
+            <div key={s.id} className="r">
+              <div className="main">
+                <div className="t" title={s.title}>
+                  {s.title || s.id}
+                </div>
+                <div className="sub num">
+                  <span className="state">
+                    <Dot color={st.color} />
+                    {st.label}
+                  </span>{" "}
+                  · quiet {s.idle_min} min
+                </div>
               </div>
-              <div className="tabular text-right font-mono text-[12px] text-fg">{gb(s.mem_gb)} GB</div>
-              <div className="tabular text-[11px] text-fg-3">quiet {s.idle_min} min</div>
-              <div className={`text-right text-[11px] font-medium ${st.cls}`}>{st.label}</div>
+              <span className="val num">{gb(s.mem_gb)} GB</span>
             </div>
           );
         })}
-      </div>
-    </>
+      </Group>
+    </Section>
   );
 }
 
@@ -165,56 +181,41 @@ function BackgroundRow({ p, onDone }: { p: GuardBackground; onDone: () => void }
   };
 
   return (
-    <div className="row grid-cols-[1fr_auto] gap-x-3 gap-y-0.5">
-      <div className="min-w-0">
-        <div className="truncate text-[12px] text-fg" title={p.label}>
+    <div className="r">
+      <div className="main">
+        <div className="t" title={p.label}>
           {p.label}
-          {p.ports.length > 0 && (
-            <span className="tabular ml-1.5 font-mono text-[11px] text-fg-2">{p.ports.map((x) => `:${x}`).join(" ")}</span>
-          )}
+          {p.ports.length > 0 && <span className="num ml-1 text-[12px] text-fg-2">{p.ports.map((x) => `:${x}`).join(" ")}</span>}
         </div>
-        {p.where && (
-          <div className="truncate text-[11px] text-fg-3" title={p.where}>
-            {p.where}
-          </div>
-        )}
-      </div>
-      <div className="tabular text-right font-mono text-[12px] text-fg">{gb(p.mem_gb)} GB</div>
-      <div className="tabular col-span-2 text-[11px] text-fg-3">
-        {span(p.age_h)} old · {p.processes} process{p.processes === 1 ? "" : "es"} · owner: {p.owner}
-      </div>
-      {p.verdict && <div className="col-span-2 text-[11px] text-fg-2">{p.verdict}</div>}
-      <div className="col-span-2 mt-1 flex flex-wrap items-center gap-2">
-        {confirming ? (
-          <>
-            <span className="text-[11px] text-fg-2">Stop this one tree?</span>
-            <button
-              onClick={stop}
-              disabled={busy}
-              className="rounded-md bg-red px-2.5 py-0.5 text-[11.5px] font-medium text-white hover:opacity-90 disabled:opacity-50"
-            >
+        <div className="sub num" title={p.where}>
+          {p.where ? `${p.where} · ` : ""}
+          {span(p.age_h)} old · {p.processes} process{p.processes === 1 ? "" : "es"} · {gb(p.mem_gb)} GB
+        </div>
+        <div className="sub">owner: {p.owner}</div>
+        {p.verdict && <div className="sub">{p.verdict}</div>}
+        {confirming && (
+          <div className="mt-[7px] flex items-center gap-1.5 text-[12px] text-fg-2">
+            Stop this one tree?
+            <button onClick={stop} disabled={busy} className="btn danger">
               {busy ? "Stopping…" : "Stop"}
             </button>
-            <button
-              onClick={() => setConfirming(false)}
-              disabled={busy}
-              className="rounded-md px-2 py-0.5 text-[11.5px] text-fg-2 hover:bg-surface-2"
-            >
+            <button onClick={() => setConfirming(false)} disabled={busy} className="btn plain">
               Cancel
             </button>
-          </>
-        ) : (
-          <button
-            onClick={() => setConfirming(true)}
-            disabled={!canStop}
-            title={canStop ? "Stop this process tree (SIGTERM)" : (p.verdict ?? "The guard does not allow stopping this one")}
-            className="rounded-md bg-surface-2 px-2.5 py-0.5 text-[11.5px] font-medium text-fg hover:bg-line-strong disabled:cursor-not-allowed disabled:opacity-40"
-          >
-            Stop
-          </button>
+          </div>
         )}
-        {msg && <span className={`min-w-0 text-[11px] ${msg.bad ? "text-orange" : "text-green"}`}>{msg.text}</span>}
+        {msg && <div className={`sub ${msg.bad ? "!text-warn" : "!text-good"}`}>{msg.text}</div>}
       </div>
+      {!confirming && (
+        <button
+          onClick={() => setConfirming(true)}
+          disabled={!canStop}
+          title={canStop ? "Stop this process tree (SIGTERM)" : (p.verdict ?? "The guard does not allow stopping this one")}
+          className="btn"
+        >
+          Stop
+        </button>
+      )}
     </div>
   );
 }
@@ -223,22 +224,24 @@ function Background({ g, onDone }: { g: GuardStatus; onDone: () => void }) {
   const list = g.mem.background;
   if (!list) return null;
   return (
-    <>
-      <Heading title={`Background processes (${list.length})`} sub="Dev servers, Studios and headless browsers. You stop one tree at a time." />
-      <div className="card mx-3">
-        {list.length === 0 && <div className="px-3.5 py-2 text-[11.5px] text-fg-3">None running.</div>}
+    <Section
+      title="Background processes"
+      count={list.length}
+      sub="Dev servers, Studios and headless browsers. You stop one tree at a time."
+    >
+      <Group>
+        {list.length === 0 && <div className="r text-fg-2">None running.</div>}
         {list.map((p) => (
           <BackgroundRow key={p.pid} p={p} onDone={onDone} />
         ))}
-      </div>
-    </>
+      </Group>
+    </Section>
   );
 }
 
 export function MemoryView() {
   const guard = useApp((s) => s.guard);
   const error = useApp((s) => s.guardError);
-  const busy = useApp((s) => s.guardBusy);
   const refreshGuard = useApp((s) => s.refreshGuard);
 
   // Read the state file every 10 s while this tab is open.
@@ -251,54 +254,31 @@ export function MemoryView() {
   const stale = guard !== null && guard.age_s > 600;
 
   return (
-    <div className="flex h-full flex-col">
-      <div className="flex shrink-0 items-center justify-between border-b border-line px-4 py-1.5 text-[11px] text-fg-3">
-        <span className="tabular">
-          {guard ? `as of ${clock(guard.at)}` : "no guard state yet"}
-          {stale && <span className="ml-1.5 text-orange">(old, the guard may be stopped)</span>}
+    <div className="page h-full">
+      <div className="statusline">
+        <span className="num">
+          {guard ? `Updated ${clock(guard.at)}` : "No guard state yet"}
+          {stale && <span className="ml-1.5 text-warn">(old, the guard may be stopped)</span>}
         </span>
-        <span className="inline-flex items-center gap-2">
-          <button
-            onClick={() => api.openActivityMonitor()}
-            className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-fg-2 hover:bg-surface hover:text-fg"
-            title="Open Activity Monitor"
-          >
-            <Activity size={11} />
-            Activity Monitor
-          </button>
-          <button
-            onClick={() => refreshGuard(true)}
-            disabled={busy}
-            className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 font-medium text-blue hover:bg-surface hover:text-blue-2 disabled:opacity-50"
-          >
-            <RefreshCw size={11} className={busy ? "animate-spin" : ""} />
-            Refresh
-          </button>
-        </span>
+        <button onClick={() => api.openActivityMonitor()} className="linkbtn" title="Open Activity Monitor">
+          Activity Monitor
+          <ArrowUpRight size={11} strokeWidth={2.4} />
+        </button>
       </div>
 
-      <div className="flex-1 overflow-y-auto pb-4">
-        {error && (
-          <div className="mx-4 mt-3 flex items-start gap-1.5 rounded-md bg-surface p-2.5 text-[11.5px] text-orange">
-            <AlertCircle size={12} className="mt-px shrink-0" />
-            <span className="min-w-0 break-words">{error}</span>
-          </div>
-        )}
-        {guard ? (
-          <>
-            <div className="pt-3">
-              <Summary g={guard} />
-            </div>
-            <Groups g={guard} />
-            <Apps g={guard} />
-            <Sessions g={guard} />
-            <Background g={guard} onDone={() => refreshGuard(true)} />
-          </>
-        ) : (
-          !error && <div className="px-4 py-6 text-[12px] text-fg-3">Reading the guard…</div>
-        )}
-        <LimitsPanel />
-      </div>
+      {error && <Notice className="mb-3">{error}</Notice>}
+      {guard ? (
+        <>
+          <Gauges g={guard} />
+          <Groups g={guard} />
+          <Apps g={guard} />
+          <Sessions g={guard} />
+          <Background g={guard} onDone={() => refreshGuard(true)} />
+        </>
+      ) : (
+        !error && <Waiting inline label="Reading the guard…" hint={DOCUMENTS_HINT} />
+      )}
+      <LimitsPanel />
     </div>
   );
 }

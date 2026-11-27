@@ -21,9 +21,14 @@
         "resizable": true,
         "visible": false,
         "decorations": true,
-        "transparent": false,
+        "transparent": true,
+        "windowEffects": {
+          "effects": ["sidebar"],
+          "state": "followsWindowActiveState"
+        },
         "titleBarStyle": "Overlay",
         "hiddenTitle": true,
+        "trafficLightPosition": { "x": 18, "y": 24 },
         "fullscreen": false,
         "skipTaskbar": true
       }

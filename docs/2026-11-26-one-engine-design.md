@@ -107,6 +107,9 @@ old `work` folder, keeps a fresh one and keeps one with an open file.
   the state), `guard_config`, `guard_set_config(key, value)`, `guard_stop(pid)`; `scan_all`, `scan_one`, `clean` keep
   their names and call `catalog` and `manual-clean` (then record history as today); `disk_status` reports the same free
   space as the guard (`df -k /`, not sysinfo's purgeable-inclusive number).
+  Since the native-look rebuild (26 Nov, evening): `scan_all` takes optional `ids` (`catalog --json ID...`) so the window
+  can scan the two slow script categories in a second call; every guard call has a time limit; the Disk tab shows one
+  free-space number, the guard's.
 - **Tray:** every 30 s read `status.json`. Title is free GB; ` !` when low, ` ×` when the guard is refusing heavy jobs,
   ` ?` when the state file is over 10 minutes old.
 - **Pipeline tab:** drop the retired rule id `shorts-intermediates` when loading `pipeline.json` (the user's file is not

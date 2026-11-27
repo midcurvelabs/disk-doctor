@@ -1,5 +1,5 @@
-import { AlertCircle } from "lucide-react";
 import { useApp } from "@/store";
+import { Notice } from "@/components/ui";
 
 /** Shown on every tab while the guard is refusing heavy jobs. The wording comes from the guard's own blockers. */
 export function RefusalLine() {
@@ -8,15 +8,11 @@ export function RefusalLine() {
   if (blockers.length === 0) return null;
   const stopFirst = guard?.stop_first?.trim();
   return (
-    <div
-      role="alert"
-      className="flex shrink-0 items-start gap-2 border-b border-line bg-surface px-4 py-2 text-[11.5px] leading-snug text-orange"
-    >
-      <AlertCircle size={13} className="mt-px shrink-0" />
-      <span className="tabular min-w-0">
-        Heavy jobs are being refused: {blockers.join(", ")}.
+    <div className="shrink-0 px-4 pt-2.5">
+      <Notice>
+        <b className="font-semibold">Heavy jobs are being refused:</b> {blockers.join(", ")}.
         {stopFirst ? ` Stop first: ${stopFirst.replace(/\.$/, "")}.` : ""}
-      </span>
+      </Notice>
     </div>
   );
 }

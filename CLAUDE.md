@@ -39,10 +39,13 @@ The contract lives in the guard and is enforced there, not in the app:
 See §11 of prd.md (P0 acceptance checklist). If a change doesn't help check one of those boxes, defer it to P1.
 
 ## Style
-- High contrast, big numbers, calm UI. Match `~/Documents/rik-docs/04_content-pipeline/drafts/when-claude-got-weak.html`.
-- No emojis in UI.
-- Tabular numerals everywhere a size or percentage appears.
-- Light / dark mode auto-follow system.
+- The look is native macOS (Rik, 26 Nov 2026). The approved prototype is the spec: `docs/prototypes/native-look-memory.html`. System font at Apple's sizes (13 text, 11 notes), system colours, grouped inset lists as in System Settings, switches for settings that apply at once, checkboxes for picking things to clean, one blue button per screen.
+- All of it lives in `src/styles.css` (tokens for light and dark, then the component classes) and `src/components/ui.tsx` (Section, Group, Switch, Notice, Waiting). Use those; do not style a new control from scratch.
+- The window is transparent with macOS vibrancy behind it (`windowEffects` in `tauri.conf.json`); `body` only adds a tint. The toolbar is 52 px with the tab picker in the centre and the open tab's own actions on the right; `trafficLightPosition` centres the traffic lights in it.
+- Big numbers, calm UI. No emojis in UI.
+- Tabular numerals everywhere a size or percentage appears (class `num`), in the system font, not monospace.
+- Light / dark mode auto-follow system. Text in a status colour uses `text-good`, `text-warn`, `text-bad` (readable in light mode); dots and bars use the plain system colours.
+- Look at a change without a build: `pnpm dev` and open `http://localhost:1420` in a browser. With no Tauri runtime the page loads made-up data from `src/preview.ts` (dev only, not in the built app); add `?refused` or `?low` for those states. Ask `guard.py can-start server` first.
 
 ## Build & run
 ```bash
@@ -62,7 +65,7 @@ Workflow-aware leftovers for Rik's video pipeline (RikGPT shorts, motion renders
 - Before any cargo, pnpm build or other heavy start, run `guard/guard.py can-start heavy`; use `cargo ... -j 4`.
 
 ## Tauri command surface
-`guard.rs` runs `/usr/local/bin/python3 -B <guard>/<script> <args>` (folder from `DISK_GUARD_DIR`, state from `DISK_GUARD_STATE`) and turns an `{"error": ...}` document or a non-zero exit into `Err(String)`.
+`guard.rs` runs `/usr/local/bin/python3 -B <guard>/<script> <args>` (folder from `DISK_GUARD_DIR`, state from `DISK_GUARD_STATE`) and turns an `{"error": ...}` document or a non-zero exit into `Err(String)`. Every call has a time limit (`limit_for`: 20 s for config, 180 s for a scan, 30 min for a clean, 60 s for the rest); at the limit the call is stopped and the error names the command and the macOS Documents access question. Opening the app again while it runs (`RunEvent::Reopen`) shows the window.
 ```rust
 // Guard
 guard_status() -> Value                      // status.json plus age_s
@@ -72,7 +75,7 @@ guard_set_config(key: String, value: Value) -> Value   // config-set KEY JSON
 guard_stop(pid: u32) -> Value                // guard.py stop-pid PID --json -> {stopped, refused}
 // Disk tab (the guard's catalog and manual-clean)
 disk_status() -> DiskStatus                  // free space from `df -k /`, same as the guard
-scan_all() -> Vec<Value>                     // catalog --json
+scan_all(ids: Option<Vec<String>>) -> Vec<Value>   // catalog --json [ID...]; the window scans the slow script categories in a second call
 scan_one(id: String) -> Value
 clean(ids: Vec<String>, dry_run: bool) -> Value        // manual-clean --json, then history
 history() -> Vec<CleanRecord>
@@ -88,6 +91,9 @@ empty_trash() -> u64
 Removed on 26 Nov 2026: `memory_pressure`, `top_processes`, `quit_process`, `catalog.rs`, `clean.rs`, `scanner.rs`, `memory.rs`, `tauri-plugin-notification`.
 
 Do not add commands without updating the design doc.
+
+## Disk tab
+One free-space number: the guard's `free_gb` (headline, bar and "used"); `df` only while the state file is missing. A scan runs in two steps once the window knows the list (kept in `localStorage` for a day, display only): the quick categories first, then the `method: "script"` ones, whose rows show "Scanning" until they answer. A first scan, or one after the guard's list changed, is one full call.
 
 ## Memory tab
 Everything comes from the guard's `status.json` (polled through `guard_status` every 10 s while the tab is open; Refresh calls `guard_refresh`): swap, pressure, memory per group, biggest other apps, live Claude sessions (listed only), background processes with the guard's `verdict` and a Stop button (disabled unless `can_stop`), and the limits and both approval lists (`approved_tiers`, `approved_stop_kinds`) written with `guard_set_config`. The app keeps no thresholds of its own. Every tab shows the refusal line when `blockers` is not empty.

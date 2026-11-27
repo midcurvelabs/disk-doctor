@@ -12,6 +12,90 @@ import {
 } from "@/lib/api";
 
 type Phase = "idle" | "scanning" | "results" | "cleaning" | "done";
+
+/**
+ * What the last scan said about each category, kept so the next scan can run in two steps:
+ * the quick categories first, the slow script categories (old renders, delivered shorts) after.
+ * It is a copy of the guard's answer for display only; the guard stays the one list.
+ * After a day, or when the guard does not know an id any more, one full scan refreshes it.
+ */
+const KNOWN_KEY = "disk-doctor.catalog.v1";
+const KNOWN_MAX_AGE_MS = 24 * 3600_000;
+
+function readKnown(): CategoryResult[] | null {
+  try {
+    const doc = JSON.parse(localStorage.getItem(KNOWN_KEY) ?? "null");
+    if (!doc || !Array.isArray(doc.categories) || Date.now() - doc.at > KNOWN_MAX_AGE_MS) return null;
+    return doc.categories;
+  } catch {
+    return null;
+  }
+}
+
+function writeKnown(categories: CategoryResult[], keepAt = false) {
+  try {
+    let at = Date.now();
+    if (keepAt) {
+      const old = JSON.parse(localStorage.getItem(KNOWN_KEY) ?? "null");
+      if (old && typeof old.at === "number") at = old.at;
+    }
+    // Sizes and skip lists are not kept: a placeholder row shows the name only.
+    const slim = categories.map((c) => ({ ...c, size_bytes: 0, paths: [], skipped: [], blocked: null }));
+    localStorage.setItem(KNOWN_KEY, JSON.stringify({ at, categories: slim }));
+  } catch {
+    // No storage: every scan is a full scan.
+  }
+}
+
+function forgetKnown() {
+  try {
+    localStorage.removeItem(KNOWN_KEY);
+  } catch {
+    // nothing to forget
+  }
+}
+
+/**
+ * Scans the catalog. With a known list it asks for the quick categories first, hands them to
+ * `onFirst` together with the ids still being scanned, then asks for the slow ones.
+ */
+async function scanCatalog(
+  previous: CategoryResult[],
+  onFirst: (categories: CategoryResult[], pending: Set<string>) => void
+): Promise<CategoryResult[]> {
+  const known = readKnown();
+  const slowIds = (known ?? []).filter((c) => c.method === "script").map((c) => c.id);
+  const quickIds = (known ?? []).filter((c) => c.method !== "script").map((c) => c.id);
+  if (!known || slowIds.length === 0 || quickIds.length === 0) {
+    const all = await api.scanAll();
+    writeKnown(all);
+    return all;
+  }
+  let quick: CategoryResult[];
+  try {
+    quick = await api.scanAll(quickIds);
+  } catch (e) {
+    if (!String(e).includes("unknown category")) throw e;
+    forgetKnown(); // the guard's list changed: one full scan
+    const all = await api.scanAll();
+    writeKnown(all);
+    return all;
+  }
+  // Until the slow ones answer, show what the last scan in this window said, or the bare name.
+  const before = new Map(previous.map((c) => [c.id, c]));
+  const placeholders = known.filter((c) => slowIds.includes(c.id)).map((c) => before.get(c.id) ?? c);
+  onFirst([...quick, ...placeholders], new Set(slowIds));
+  let slow: CategoryResult[];
+  try {
+    slow = await api.scanAll(slowIds);
+  } catch (e) {
+    if (String(e).includes("unknown category")) forgetKnown();
+    throw e;
+  }
+  const all = [...quick, ...slow];
+  writeKnown(all, true);
+  return all;
+}
 export type Tab = "disk" | "pipeline" | "memory";
 type PipePhase = "idle" | "scanning" | "results" | "working" | "done";
 
@@ -29,6 +113,8 @@ interface AppState {
   phase: Phase;
   scannedAt: number | null;
   rescanning: boolean;
+  /** Ids of slow categories whose scan is still running; their rows show a spinner and cannot be picked. */
+  slowPending: Set<string>;
   lastCleanResult: CleanResult | null;
   error: string | null;
 
@@ -71,6 +157,7 @@ export const useApp = create<AppState>((set, get) => ({
   phase: "idle",
   scannedAt: null,
   rescanning: false,
+  slowPending: new Set(),
   lastCleanResult: null,
   error: null,
 
@@ -96,31 +183,47 @@ export const useApp = create<AppState>((set, get) => ({
   scan: async () => {
     set({ phase: "scanning", error: null });
     try {
-      const categories = await api.scanAll();
-      set({ categories, phase: "results", scannedAt: Date.now() });
+      const categories = await scanCatalog(get().categories, (first, slowPending) =>
+        set({ categories: first, slowPending, phase: "results", scannedAt: Date.now() })
+      );
+      set({ categories, slowPending: new Set(), phase: "results", scannedAt: Date.now() });
     } catch (e) {
-      set({ phase: "idle", error: String(e) });
+      // A failure of the second step keeps the quick results on screen.
+      const partial = get().slowPending.size > 0;
+      set({ phase: partial ? "results" : "idle", slowPending: new Set(), error: String(e) });
     }
   },
 
   // Re-scan while the current list stays on screen. Keeps selections that
   // still have something to clean.
   rescan: async () => {
-    if (get().rescanning || get().phase === "scanning" || get().phase === "cleaning") return;
+    if (get().rescanning || get().slowPending.size > 0 || get().phase === "scanning" || get().phase === "cleaning") return;
     if (get().phase !== "results") {
-      await Promise.all([get().refreshStatus(), get().scan()]);
+      await Promise.all([get().refreshStatus(), get().refreshGuard(), get().scan()]);
       return;
     }
     set({ rescanning: true, error: null });
-    try {
-      const [categories] = await Promise.all([api.scanAll(), get().refreshStatus()]);
+    const keepLive = (categories: CategoryResult[], pending: Set<string>) => {
       const live = new Set(
-        categories.filter((c) => c.size_bytes > 0 && !c.blocked).map((c) => c.id)
+        categories.filter((c) => c.size_bytes > 0 && !c.blocked && !pending.has(c.id)).map((c) => c.id)
       );
-      const selectedIds = new Set([...get().selectedIds].filter((id) => live.has(id)));
-      set({ categories, selectedIds, scannedAt: Date.now(), rescanning: false });
+      return new Set([...get().selectedIds].filter((id) => live.has(id)));
+    };
+    try {
+      get().refreshStatus();
+      get().refreshGuard();
+      const categories = await scanCatalog(get().categories, (first, slowPending) =>
+        set({ categories: first, slowPending, selectedIds: keepLive(first, slowPending), scannedAt: Date.now(), rescanning: false })
+      );
+      set({
+        categories,
+        slowPending: new Set(),
+        selectedIds: keepLive(categories, new Set()),
+        scannedAt: Date.now(),
+        rescanning: false,
+      });
     } catch (e) {
-      set({ rescanning: false, error: String(e) });
+      set({ rescanning: false, slowPending: new Set(), error: String(e) });
     }
   },
 
@@ -134,7 +237,7 @@ export const useApp = create<AppState>((set, get) => ({
   selectRisk: (risk) => {
     const next = new Set(get().selectedIds);
     for (const c of get().categories) {
-      if (c.risk === risk && c.size_bytes > 0 && !c.blocked) next.add(c.id);
+      if (c.risk === risk && c.size_bytes > 0 && !c.blocked && !get().slowPending.has(c.id)) next.add(c.id);
     }
     set({ selectedIds: next });
   },

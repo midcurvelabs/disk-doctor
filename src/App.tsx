@@ -54,10 +54,10 @@ export default function App() {
   }, []);
 
   return (
-    <div className="flex h-screen w-screen flex-col bg-bg text-fg">
+    <div className="flex h-screen w-screen flex-col">
       <Toolbar />
       <RefusalLine />
-      <main className="flex-1 overflow-hidden">
+      <main className="min-h-0 flex-1 overflow-hidden">
         {tab === "disk" ? <DiskView /> : tab === "pipeline" ? <PipelineView /> : <MemoryView />}
       </main>
     </div>

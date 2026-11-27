@@ -127,9 +127,9 @@ export type GuardStatus = {
 
 export type EditableSpec = {
   type: string;
-  min?: number;
-  max?: number;
-  choices?: (number | string)[];
+  min?: number | null;
+  max?: number | null;
+  choices?: (number | string)[] | null;
 };
 
 /** `disk_guard.py config --json`. */
@@ -214,7 +214,8 @@ export const api = {
   guardSetConfig: (key: string, value: unknown) =>
     invoke<GuardConfig>("guard_set_config", { key, value }),
   guardStop: (pid: number) => invoke<GuardStop>("guard_stop", { pid }),
-  scanAll: () => invoke<CategoryResult[]>("scan_all"),
+  /** All categories, or only the named ones (`disk_guard.py catalog --json ID...`). */
+  scanAll: (ids?: string[]) => invoke<CategoryResult[]>("scan_all", { ids: ids && ids.length > 0 ? ids : null }),
   scanOne: (id: string) => invoke<CategoryResult>("scan_one", { id }),
   clean: (ids: string[], dryRun = false) =>
     invoke<CleanResult>("clean", { ids, dryRun }),
