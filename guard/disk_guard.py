@@ -62,7 +62,7 @@ DEFAULTS = {"threshold_gb": 25, "critical_gb": 8, "renotify_hours": 3, "sandisk"
             "override_floor_gb": 3, "override_max_min": 240, "wait_notify_min": 5, "wait_renotify_min": 30,
             "swap_hold_s": 0, "media_work_after_days": 3, "render_after_hours": 24, "desk_live_days": 7,
             "battery_warn_pct": 30, "battery_notify_min": 15, "idle_slot_notify_min": 3}
-HISTORY_MAX_BYTES = 900_000          # about 3 days of 2-minute samples
+HISTORY_MAX_BYTES = 2_600_000        # about 14 days of 2-minute samples (27 Nov 2026: enough to recalibrate the limits)
 
 
 def log(msg: str) -> None:

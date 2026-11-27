@@ -531,6 +531,11 @@ def cmd_hook(_a) -> int:
             return 0
         kind, name = hit
         what = "server start" if kind == "server" else "heavy job"
+        try:                                  # every refusal is counted, for the next calibration (27 Nov 2026)
+            waits.event({"event": "hook refused", "label": name, "why": why,
+                         "session": os.environ.get("CLAUDE_CODE_HOST_SESSION_ID")})
+        except Exception:
+            pass
         print(f"Machine guard, {what} ({name}) not started. {refusal(why, m)} Do not retry in a loop: tell Rik, or "
               "start `guard.py wait-for heavy` once with run_in_background and end the turn (it wakes you when heavy "
               "jobs are admitted again). Only Rik turns on the override (Disk Doctor, or `guard.py override 30m --why "
