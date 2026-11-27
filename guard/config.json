@@ -3,19 +3,32 @@
   "critical_gb": 8,
   "renotify_hours": 3,
   "sandisk": "/Volumes/SandiskSSD-Media",
-  "approved_tiers": ["engine", "apps", "icloud"],
+  "approved_tiers": [
+    "engine",
+    "apps",
+    "icloud",
+    "packages",
+    "xcode"
+  ],
   "clean_every_min": 30,
-  "swap_limit_gb": 8,
+  "swap_limit_gb": 14,
   "pressure_limit": 4,
   "heavy_min_free_gb": 8,
   "swap_jump_gb": 2,
   "disk_drop_gb": 5,
   "jump_window_min": 10,
-  "session_warn_over": 6,
+  "session_warn_over": 10,
   "session_idle_min": 30,
   "idle_hours": 2,
   "ended_quiet_min": 30,
   "quiet_cpu_pct": 1.0,
-  "protected_ports": {"3021": "Rik's live LF10 Studio", "3031": "Rik's live LF11 Studio"},
-  "approved_stop_kinds": []
+  "protected_ports": {
+    "3021": "Rik's live LF10 Studio",
+    "3031": "Rik's live LF11 Studio"
+  },
+  "approved_stop_kinds": [],
+  "swap_warn_gb": 10,
+  "swap_hard_gb": 18,
+  "swap_hold_s": 120,
+  "heavy_warn_free_gb": 15
 }
