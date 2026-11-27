@@ -230,6 +230,12 @@ class Hook(unittest.TestCase):
     def test_fails_open_on_bad_input(self):
         self.assertEqual(run("hook", extra=FULL, stdin="not json").returncode, 0)
 
+    def test_a_refusal_is_logged_for_the_next_calibration(self):
+        state = Path(os.environ["DISK_GUARD_STATE"])
+        before = (state / "waits.jsonl").read_text().count("hook refused") if (state / "waits.jsonl").exists() else 0
+        self.hook("Bash", {"command": "ffmpeg -i a.mp4 b.mp4"}, FULL)
+        self.assertEqual((state / "waits.jsonl").read_text().count("hook refused"), before + 1)
+
     def test_the_retired_guard_ok_comment_no_longer_lets_a_command_through(self):
         r = self.hook("Bash", {"command": "ffmpeg -i a.mp4 b.mp4  # guard-ok: Rik said go"}, FULL)
         self.assertEqual(r.returncode, 2, r.stderr)
