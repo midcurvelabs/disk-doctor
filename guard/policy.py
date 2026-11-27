@@ -145,7 +145,8 @@ def t_media_work(entry) -> list[dict]:
         if not has_final(project):
             continue                                    # not delivered: no entry, it is not a candidate at all
         real = os.path.realpath(work)
-        why = shown(real, live)
+        import tiers
+        why = tiers.refusal(work, derived=True) or shown(real, live)   # e.g. a HyperFrames project (.hyperframes) inside
         age = now - newest_mtime(work)
         if why is None and age < after:
             why = f"changed {age / 86400:.1f} days ago (waits {after / 86400:g})"
