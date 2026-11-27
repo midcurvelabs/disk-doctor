@@ -96,7 +96,7 @@ async function scanCatalog(
   writeKnown(all, true);
   return all;
 }
-export type Tab = "disk" | "pipeline" | "memory";
+export type Tab = "now" | "disk" | "pipeline" | "memory";
 type PipePhase = "idle" | "scanning" | "results" | "working" | "done";
 
 interface AppState {
@@ -145,7 +145,7 @@ interface AppState {
 }
 
 export const useApp = create<AppState>((set, get) => ({
-  tab: "disk",
+  tab: "now",
   setTab: (tab) => set({ tab }),
 
   disk: null,

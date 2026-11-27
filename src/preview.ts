@@ -11,6 +11,8 @@ const GIB = 1_073_741_824;
 const q = new URLSearchParams(location.search);
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
+let previewOverride: GuardStatus["override"] = null;
+
 const status = (): GuardStatus => ({
   at: new Date().toISOString(),
   free_gb: q.has("low") ? 18.2 : 57.1,
@@ -25,6 +27,20 @@ const status = (): GuardStatus => ({
   queue: { running: [], waiting: [] },
   approved_tiers: config.config.approved_tiers,
   age_s: 20,
+  t: Date.now() / 1000,
+  procs_t: Date.now() / 1000 - 40,
+  warnings: q.has("refused") ? [] : ["swap 10.4 GB (warn at 10, refused at 14)", "pressure warning"],
+  held_by_guard: q.has("refused") ? ["swap 14.6 GB (limit 14, held 2 min)"] : [],
+  free_it: q.has("refused") ? "close tabs in or quit Chrome: 8.8 GB" : "",
+  override: previewOverride,
+  sandisk_path: "/Volumes/SandiskSSD-Media",
+  waits: q.has("refused")
+    ? [{ ticket: "1795799533-0067834", label: "rikgpt|115-claude-learns-my-notes|intake cfr", class: "heavy",
+         since: Date.now() / 1000 - 1500, waited_min: 25, why: ["swap 14.6 GB (limit 14, held 2 min)"],
+         free_it: "close tabs in or quit Chrome: 8.8 GB", session: "b" }]
+    : [],
+  waiters: [{ pid: 4242, kind: "job", target: "rikgpt|115-claude-learns-my-notes|intake cfr", until: "done",
+              since: Date.now() / 1000 - 1400, session: "b", status: "waiting", waited_min: 23 }],
   mem: {
     swap_used_gb: q.has("refused") ? 8.6 : 4.5,
     swap_total_gb: 9,
@@ -199,6 +215,26 @@ export function install() {
         case "guard_stop":
           await wait(400);
           return { stopped: 4, refused: null };
+        case "guard_policy":
+          await wait(900);
+          return {
+            at: new Date().toISOString(), free_gb: 26.6, threshold_gb: 25,
+            tiers: [
+              { id: "old-renders", title: "Superseded render versions", cost: "NOT rebuildable cheaply.", approved: false, bytes: 0.61 * GIB, held_bytes: 11.04 * GIB,
+                entries: [{ label: "RikGPT/lf11 (3 old versions)", bytes: 0.61 * GIB, held_bytes: 0, skip: null, paths: [] },
+                          { label: "RikGPT/content-os-longform: older versions kept", bytes: 0, held_bytes: 4.32 * GIB, skip: "a live Desk round shows lf11_final_v4_720p.mp4", paths: [] }] },
+              { id: "media-work", title: "Work folders of delivered projects", cost: "Intermediates of a delivered cut.", approved: false, bytes: 2.86 * GIB, held_bytes: 46.9 * GIB, entries: [] },
+              { id: "packages", title: "Package caches", cost: "Downloads again on the next install.", approved: false, bytes: 3.06 * GIB, held_bytes: 0, entries: [] },
+              { id: "xcode", title: "Xcode and native build output", cost: "Rebuilds on the next build.", approved: false, bytes: 2.85 * GIB, held_bytes: 0, entries: [] },
+            ],
+          };
+        case "guard_override": {
+          await wait(300);
+          const m = Number(args.minutes);
+          const now = Date.now() / 1000;
+          previewOverride = m > 0 ? { set_at: now, until: now + m * 60, minutes: m, why: String(args.why), by: "Rik in Disk Doctor", left_min: m } : null;
+          return { override: previewOverride };
+        }
         case "scan_all": {
           const ids = args.ids as string[] | null;
           const slow = !ids || ids.some((id) => catalog.find((c) => c.id === id)?.method === "script");

@@ -28,6 +28,23 @@ Memory is the **footprint** that Activity Monitor shows, which includes compress
 
 macOS can report pressure "warning" for a few seconds when many processes start or stop. A warning counts only if it holds across three readings over 4 s. "Critical" counts at once.
 
+## Guard v2 (27 Nov 2026, branch guard-v2-calibrate-wait-policy)
+
+Design, data and before/after: `docs/2026-11-27-guard-v2.md`. Storage policy: `docs/2026-11-27-storage-policy.md`.
+
+- **Live line:** `com.rik.disk-guard-tick` refreshes the line every 20 s; it starts `as of HH:MM:SS`.
+- **Warn band:** the line says `heavy jobs OK, WARN: ...` before any refusal. Swap refuses only when it held at the limit
+  for `swap_hold_s`, or at once at `swap_hard_gb`.
+- **Waits report:** a queue job the guard holds is listed in the line, in Disk Doctor and in `<state>/waits.jsonl`, with
+  what frees it; a notification goes out after 5 min, then every 30.
+- **Waiting without polling:** `guard.py wait-for job '<label>' --until done` (or `file <path> --stable 10s`,
+  `mount sandisk`, `heavy`, `pid <n>`), started once with run_in_background before the turn ends. It exits when the
+  condition holds (0), the job gave up (3), on timeout (4) or a signal (143), and the app wakes the session.
+- **One override:** `guard.py override 30m --why "<Rik's words>"` or the switch in Disk Doctor's Now tab. Refusals become
+  warnings until it ends; under 3 GB free disk it still refuses. Logged. `# guard-ok:` no longer works.
+- **Policy tiers:** `media-work` (new) and `old-renders` (now in `policy.py`, with the live Desk check);
+  `disk_guard.py policy --json` is the dry run the app shows.
+
 ## Before a heavy job
 
 ```bash

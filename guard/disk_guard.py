@@ -4,7 +4,9 @@ and processes are only stopped for kinds in "approved_stop_kinds". The memory co
 sessions, mem, stop, hook) are in guard.py.
 
   disk_guard.py check [--no-notify]   measure, write the state file, notify if needed (launchd runs this every 2 min)
-  disk_guard.py line [--cached]       print the state line; --cached reuses one under 5 min old (no notify, no cleanup)
+  disk_guard.py tick                  the 20-second refresh: disk, swap, pressure, SanDisk, queue and waits measured
+                                      now, the process picture kept from the last check (launchd job ...disk-guard-tick)
+  disk_guard.py line [--cached]       print the state line; --cached reuses one under 30 s old (no notify, no cleanup)
   disk_guard.py tiers [--paths]       what each cleanup tier would delete today (dry run, deletes nothing)
   disk_guard.py clean <tier>... [--run]   dry run; --run only works for approved tiers
   disk_guard.py test-notify           send one test notification
@@ -44,6 +46,7 @@ CONFIG = Path(os.environ.get("DISK_GUARD_CONFIG", HERE / "config.json"))
 QUEUE = Path(os.environ.get("RENDER_QUEUE_DIR", "/tmp/render-queue"))
 PAUSE_PREFIX = "disk-guard|sandisk-eject"
 LABEL = "com.rik.disk-guard"
+LABELS = (LABEL, "com.rik.disk-guard-tick")
 PLIST = Path.home() / "Library/LaunchAgents" / f"{LABEL}.plist"
 LOG = Path(os.environ.get("DISK_GUARD_LOG") or Path.home() / "Library/Logs/disk-guard.log")
 GB = 1024 ** 3
@@ -52,7 +55,12 @@ DEFAULTS = {"threshold_gb": 25, "critical_gb": 8, "renotify_hours": 3, "sandisk"
             # memory (26 Nov 2026)
             "swap_limit_gb": 12, "pressure_limit": 2, "heavy_min_free_gb": 8, "swap_jump_gb": 2, "disk_drop_gb": 5,
             "jump_window_min": 10, "session_warn_over": 6, "session_idle_min": 30, "idle_hours": 2,
-            "ended_quiet_min": 30, "quiet_cpu_pct": 1.0, "protected_ports": {}, "approved_stop_kinds": []}
+            "ended_quiet_min": 30, "quiet_cpu_pct": 1.0, "protected_ports": {}, "approved_stop_kinds": [],
+            # 27 Nov 2026: a warn band before each refusal, swap that refuses only with pressure, the one override,
+            # waits that report. These defaults keep the old behaviour; config.json sets the calibrated values.
+            "swap_warn_gb": 8, "swap_hard_gb": 64, "swap_needs_pressure": False, "heavy_warn_free_gb": 8,
+            "override_floor_gb": 3, "override_max_min": 240, "wait_notify_min": 5, "wait_renotify_min": 30,
+            "swap_hold_s": 0, "media_work_after_days": 3, "render_after_hours": 24, "desk_live_days": 7}
 HISTORY_MAX_BYTES = 900_000          # about 3 days of 2-minute samples
 
 
@@ -109,23 +117,123 @@ def queue_state() -> dict:
     return {"running": run, "waiting": wait, "paused": paused, "active": bool(run or wait)}
 
 
+def mounted_path(path: str) -> str | None:
+    """Where the drive is mounted now, or None. macOS mounts it at "<name> 1" when the old mount point folder was left
+    behind (after an unclean unplug), so the configured path alone can read MISSING while the drive is in.
+    DISK_GUARD_FAKE_SANDISK (a folder) is for tests."""
+    fake = os.environ.get("DISK_GUARD_FAKE_SANDISK")
+    if fake is not None:
+        return fake if fake and os.path.isdir(fake) else None
+    if os.path.ismount(path):
+        return path
+    base = Path(path)
+    try:
+        for alt in sorted(base.parent.glob(base.name + " *")):
+            if os.path.ismount(alt):
+                return str(alt)
+    except OSError:
+        pass
+    return None
+
+
+# ---------------------------------------------------------------- the one override (27 Nov 2026)
+def override_file() -> Path:
+    return STATE / "override.json"
+
+
+def override_state() -> dict | None:
+    """The live override, or None. While it holds, the guard's refusals become warnings, except the disk floor."""
+    doc = read_json(override_file(), None)
+    if not doc or doc.get("until", 0) <= time.time():
+        return None
+    doc["left_min"] = round((doc["until"] - time.time()) / 60)
+    return doc
+
+
+def set_override(minutes: float, why: str, by: str) -> dict:
+    cfg = config()
+    if not why.strip():
+        raise ValueError("say why (Rik's words), for example --why \"Rik: go anyway for the EP41 renders\"")
+    if not 1 <= minutes <= cfg["override_max_min"]:
+        raise ValueError(f"minutes must be from 1 to {cfg['override_max_min']}")
+    now = time.time()
+    doc = {"set_at": int(now), "until": int(now + minutes * 60), "minutes": minutes, "why": why.strip(), "by": by}
+    STATE.mkdir(parents=True, exist_ok=True)
+    write_atomic(override_file(), json.dumps(doc))
+    with (STATE / "overrides.jsonl").open("a") as fh:
+        fh.write(json.dumps({"t": int(now), "event": "on", **doc}) + "\n")
+    log_file(f"override ON for {minutes:g} min, until {datetime.fromtimestamp(doc['until']):%H:%M}, by {by}: {doc['why']}")
+    return doc
+
+
+def clear_override(by: str) -> bool:
+    was = override_state()
+    try:
+        override_file().unlink()
+    except OSError:
+        pass
+    if was:
+        with (STATE / "overrides.jsonl").open("a") as fh:
+            fh.write(json.dumps({"t": int(time.time()), "event": "off", "by": by}) + "\n")
+        log_file(f"override OFF by {by} ({was['left_min']} min were left)")
+    return was is not None
+
+
+def swap_readings() -> list:
+    return read_json(STATE / "swap_recent.json", [])
+
+
+def remember_swap(swap: float) -> None:
+    """The tick and the check keep 15 minutes of swap readings for the hold rule."""
+    now = time.time()
+    rows = [r for r in swap_readings() if now - r[0] <= 900] + [[round(now, 1), swap]]
+    STATE.mkdir(parents=True, exist_ok=True)
+    write_atomic(STATE / "swap_recent.json", json.dumps(rows))
+
+
+def swap_held(cfg: dict, now_gb: float) -> float | None:
+    """The lowest swap over the last swap_hold_s, or None when the rule is off or the readings do not cover the window
+    (then the current value counts, as before)."""
+    hold = cfg.get("swap_hold_s", 0)
+    if not hold:
+        return None
+    now = time.time()
+    rows = swap_readings()
+    if not rows or now - rows[0][0] < hold or now - rows[-1][0] > 60:
+        return None
+    return min([r[1] for r in rows if now - r[0] <= hold] + [now_gb])
+
+
 def measure(cfg: dict) -> dict:
     """Disk, SanDisk, render queue, swap and pressure. Fast (under 0.2 s); full() adds the process picture."""
     fake = os.environ.get("DISK_GUARD_FAKE_FREE_GB")
     free = float(fake) if fake else shutil.disk_usage("/").free / GB
-    ssd = cfg["sandisk"]
-    mounted = os.path.ismount(ssd)
+    ssd = mounted_path(cfg["sandisk"])
     ssd_free = None
-    if mounted:
+    if ssd:
         try:
             ssd_free = shutil.disk_usage(ssd).free / GB
         except OSError:
             pass
     mem = machine.settled(machine.quick(), cfg["pressure_limit"])
-    return {"at": datetime.now().astimezone().isoformat(timespec="seconds"), "free_gb": round(free, 1),
+    held_gb = swap_held(cfg, mem["swap_used_gb"])
+    if held_gb is not None:
+        mem["swap_held_gb"] = held_gb
+    held = machine.blockers(mem, free, cfg)
+    warns = machine.warnings(mem, free, cfg)
+    ov = override_state()
+    blockers = held
+    if ov:
+        warns = [f"let through by the override: {b}" for b in held] + warns
+        blockers = ([f"{free:.1f} GB disk free (floor {cfg['override_floor_gb']}, holds even with the override)"]
+                    if free < cfg["override_floor_gb"] else [])
+    return {"at": datetime.now().astimezone().isoformat(timespec="seconds"), "t": round(time.time(), 1),
+            "free_gb": round(free, 1),
             "threshold_gb": cfg["threshold_gb"], "low": free < cfg["threshold_gb"], "swap_used_gb": mem["swap_used_gb"],
-            "mem": mem, "blockers": machine.blockers(mem, free, cfg), "swap_limit_gb": cfg["swap_limit_gb"],
-            "sandisk_mounted": mounted, "sandisk_free_gb": None if ssd_free is None else round(ssd_free, 1),
+            "mem": mem, "blockers": blockers, "held_by_guard": held, "warnings": warns, "override": ov,
+            "swap_limit_gb": cfg["swap_limit_gb"],
+            "sandisk_mounted": ssd is not None, "sandisk_path": ssd,
+            "sandisk_free_gb": None if ssd_free is None else round(ssd_free, 1),
             "queue": queue_state(), "approved_tiers": cfg["approved_tiers"]}
 
 
@@ -151,6 +259,8 @@ def full(cfg: dict, m: dict, keep_samples: bool = False) -> dict:
         c["can_stop"] = not c["protected"] and not c["connected"]
     m["stop_first"] = machine.stop_first(snap)
     m["mem"] = snap
+    m["procs_t"] = round(time.time(), 1)
+    m["free_it"] = machine.free_it(snap, m["free_gb"], cfg) if m["held_by_guard"] else ""
     if keep_samples:
         STATE.mkdir(parents=True, exist_ok=True)
         write_atomic(STATE / "quiet.json", json.dumps(samples))
@@ -160,6 +270,14 @@ def full(cfg: dict, m: dict, keep_samples: bool = False) -> dict:
 def memory_text(m: dict) -> str:
     mem = m["mem"]
     head = f"heavy jobs REFUSED: {', '.join(m['blockers'])}" if m["blockers"] else "heavy jobs OK"
+    if m.get("override") and not m["blockers"]:
+        ov = m["override"]
+        head = (f"heavy jobs LET THROUGH by the override until {datetime.fromtimestamp(ov['until']):%H:%M} "
+                f"({ov['why'][:60]})")
+    elif m.get("warnings"):
+        head += f", WARN: {', '.join(m['warnings'])}"
+    if m["blockers"] and m.get("free_it"):
+        head += f" (frees it: {m['free_it']})"
     out = f"{head} | swap {mem['swap_used_gb']} GB (limit {m['swap_limit_gb']}), pressure {mem['pressure_name']}"
     if "groups" in mem:
         g = {k: v["mem_gb"] for k, v in mem["groups"].items()}
@@ -183,7 +301,14 @@ def status_line(m: dict) -> str:
     if m["sandisk_mounted"]:
         ssd = "SanDisk mounted" + (f" ({m['sandisk_free_gb']:.0f} GB free)" if m["sandisk_free_gb"] is not None else "")
     auto = ",".join(m["approved_tiers"]) or "off (notify only)"
-    return (f"{m['at'][:16].replace('T', ' ')} | {disk} | {memory_text(m)} | {ssd} | render queue {qs}"
+    w = m.get("waits") or []
+    if w:
+        qs += (f", {len(w)} held by the guard, longest {w[0]['waited_min']:.0f} min ('{w[0]['label']}'); wake: "
+               f"guard.py wait-for job '<label>'")
+    stamp = f"as of {m['at'][11:19]}"
+    if m.get("procs_t") and m.get("t") and m["t"] - m["procs_t"] > 90:
+        stamp += f", processes as of {datetime.fromtimestamp(m['procs_t']):%H:%M}"
+    return (f"{m['at'][:10]} {stamp} | {disk} | {memory_text(m)} | {ssd} | render queue {qs}"
             f" | auto-clean {auto}")
 
 
@@ -275,10 +400,11 @@ def alerts(m: dict, cfg: dict, climb: str | None = None) -> None:
         job = (q["running"] or q["waiting"])[0]
         if notify("SanDisk is not mounted", f"The render queue is active ({job}). Plug in the SanDisk."):
             sent["sandisk"] = time.time()
-    short = mem["swap_used_gb"] >= cfg["swap_limit_gb"] or mem["pressure"] >= cfg["pressure_limit"]
-    if due(sent, "memory", short, every) and "sessions" in mem:
-        if notify("Memory is over the limit", f"{', '.join(m['blockers'])}. Stop first: {machine.stop_first(mem)}"):
+    short = machine.memory_over(mem, cfg) and not m.get("override")
+    if due(sent, "memory", short and not m.get("waits"), every) and "sessions" in mem:
+        if notify("Memory is over the limit", f"{', '.join(m['blockers'])}. Frees it: {m.get('free_it') or machine.stop_first(mem)}"):
             sent["memory"] = time.time()
+    wait_alerts(m, cfg)
     if due(sent, "climb", climb is not None, 1) and "groups" in mem:
         big = max((k for k in mem["groups"] if k != "other"), key=lambda k: mem["groups"][k]["mem_gb"])
         if notify("Memory or disk is moving fast",
@@ -322,10 +448,31 @@ def auto_clean(m: dict, cfg: dict, notify_on: bool) -> dict:
     return after
 
 
+def wait_alerts(m: dict, cfg: dict) -> None:
+    """One notification for the jobs the guard holds back: when the first passes wait_notify_min, then every
+    wait_renotify_min. It says what waits, why, and the one thing that frees it."""
+    import waits
+    rows, now = m.get("waits") or [], time.time()
+    due_rows = [w for w in rows if (not w.get("notified") and now - w["since"] >= cfg["wait_notify_min"] * 60)
+                or (w.get("notified") and now - w["notified"] >= cfg["wait_renotify_min"] * 60)]
+    if not due_rows:
+        return
+    first = rows[0]
+    title = (f"Waiting {first['waited_min']:.0f} min: {first['label']}" if len(rows) == 1 else
+             f"{len(rows)} jobs waiting, longest {first['waited_min']:.0f} min")
+    body = f"Held by the guard: {', '.join(first['why'])}."
+    if m.get("free_it"):
+        body += f" Frees it: {m['free_it']}."
+    body += " Or Disk Doctor: let heavy jobs through."
+    if notify(title, body):
+        for w in rows:
+            waits.touch_notified(w)
+
+
 def auto_stop(m: dict, cfg: dict) -> None:
     """Asks processes of approved kinds to quit, only while memory is over the limit. The list is empty until Rik says."""
     mem = m["mem"]
-    over = mem["swap_used_gb"] >= cfg["swap_limit_gb"] or mem["pressure"] >= cfg["pressure_limit"]
+    over = machine.memory_over(mem, cfg)
     if not (over and "background" in mem):
         return
     for kind in cfg["approved_stop_kinds"]:
@@ -346,9 +493,40 @@ def log_if_news(m: dict, line: str) -> None:
         write_atomic(mark, json.dumps({"t": now, "state": state}))
 
 
+def with_waits(m: dict) -> dict:
+    """Adds the jobs held by the guard and the live wait-for processes (both sweep dead entries)."""
+    try:
+        import waits
+        m["waits"], m["waiters"] = waits.sweep(), waits.waiters()
+    except Exception as err:
+        log(f"wait sweep failed: {type(err).__name__}: {err}")
+    return m
+
+
+def cmd_tick(_a) -> int:
+    """Every 20 s (launchd): what can change fast is measured now (under 0.2 s), the process picture (2 to 5 s) is kept
+    from the last check and stamped with its own time. No notifications, no cleanup."""
+    cfg = config()
+    m = measure(cfg)
+    remember_swap(m["swap_used_gb"])
+    prev = read_json(STATE / "status.json", {})
+    pm = prev.get("mem") or {}
+    if "groups" in pm and time.time() - prev.get("procs_t", 0) < 600:
+        m["mem"] = {**pm, **m["mem"]}
+        m["procs_t"] = prev["procs_t"]
+        m["stop_first"] = prev.get("stop_first", "")
+        m["free_it"] = machine.free_it(m["mem"], m["free_gb"], cfg) if m["held_by_guard"] else ""
+    with_waits(m)
+    if read_json(STATE / "status.json", {}).get("procs_t", 0) > m.get("procs_t", 0) + 1:
+        return 0                         # a check wrote a newer picture meanwhile: keep it, the next tick merges it
+    save(m)
+    return 0
+
+
 def cmd_check(a) -> int:
     cfg = config()
-    m = full(cfg, measure(cfg), keep_samples=True)
+    m = with_waits(full(cfg, measure(cfg), keep_samples=True))
+    remember_swap(m["swap_used_gb"])
     climb = record(m, cfg)
     line = save(m)                       # state and alerts first: a cleanup can take minutes on a busy machine
     if not a.no_notify:
@@ -359,8 +537,9 @@ def cmd_check(a) -> int:
         after = auto_clean(m, cfg, not a.no_notify)
         if after is not m:               # cleanup ran: show the new free space without listing processes again
             after["mem"] = {**m["mem"], **after["mem"]}
-            if "stop_first" in m:
-                after["stop_first"] = m["stop_first"]
+            for k in ("stop_first", "procs_t", "free_it", "waits", "waiters"):
+                if k in m:
+                    after[k] = m[k]
             log_if_news(after, save(after))
     return 0
 
@@ -368,13 +547,13 @@ def cmd_check(a) -> int:
 def cmd_line(a) -> int:
     if a.cached:
         try:
-            if time.time() - (STATE / "status").stat().st_mtime < 300:
+            if time.time() - (STATE / "status").stat().st_mtime < 30:
                 print((STATE / "status").read_text().strip())
                 return 0
         except OSError:
             pass
     cfg = config()
-    print(save(full(cfg, measure(cfg))))
+    print(save(with_waits(full(cfg, measure(cfg)))))
     return 0
 
 
@@ -402,6 +581,25 @@ def show(tier: str, with_paths: bool) -> int:
             for p in e["measured"]:
                 print(f"              {p.replace(str(Path.home()), '~')}")
     return total
+
+
+POLICY_TIERS = ("old-renders", "media-work", "packages", "xcode")
+
+
+def cmd_policy(a) -> int:
+    """The storage policy's dry run for Disk Doctor: per tier what would go now, what is held and why. Deletes nothing."""
+    import tiers
+    cfg, out = config(), []
+    for t in POLICY_TIERS:
+        rows = tiers.plan(t)
+        out.append({"id": t, "title": tiers.TIERS[t][0], "cost": tiers.TIERS[t][1], "approved": t in cfg["approved_tiers"],
+                    "bytes": sum(e["bytes"] for e in rows), "held_bytes": sum(e.get("held_bytes", 0) for e in rows),
+                    "entries": [{"label": e["label"], "bytes": e["bytes"], "held_bytes": e.get("held_bytes", 0),
+                                 "skip": e["skip"], "paths": [p.replace(str(Path.home()), "~") for p in e["measured"]][:50]}
+                                for e in rows]})
+    emit({"at": datetime.now().astimezone().isoformat(timespec="seconds"), "free_gb": measure(cfg)["free_gb"],
+          "threshold_gb": cfg["threshold_gb"], "tiers": out})
+    return 0
 
 
 def cmd_tiers(a) -> int:
@@ -441,26 +639,34 @@ def cmd_test(_a) -> int:
 
 
 def cmd_install(_a) -> int:
-    tpl = plistlib.loads((HERE / f"{LABEL}.plist").read_bytes())
-    PLIST.parent.mkdir(parents=True, exist_ok=True)
-    PLIST.write_bytes(plistlib.dumps(tpl))
-    dom = f"gui/{os.getuid()}"
-    subprocess.run(["launchctl", "bootout", f"{dom}/{LABEL}"], capture_output=True)
-    r = subprocess.run(["launchctl", "bootstrap", dom, str(PLIST)], capture_output=True, text=True)
-    print(f"installed {PLIST} (rc {r.returncode}) {r.stderr.strip()}")
-    return r.returncode
+    """Loads both launchd jobs: the 2-minute check and the 20-second tick (27 Nov 2026)."""
+    dom, rc = f"gui/{os.getuid()}", 0
+    for label in LABELS:
+        tpl = plistlib.loads((HERE / f"{label}.plist").read_bytes())
+        dest = PLIST.parent / f"{label}.plist"
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(plistlib.dumps(tpl))
+        subprocess.run(["launchctl", "bootout", f"{dom}/{label}"], capture_output=True)
+        r = subprocess.run(["launchctl", "bootstrap", dom, str(dest)], capture_output=True, text=True)
+        print(f"installed {dest} (rc {r.returncode}) {r.stderr.strip()}")
+        rc = rc or r.returncode
+    return rc
 
 
 def cmd_uninstall(_a) -> int:
-    subprocess.run(["launchctl", "bootout", f"gui/{os.getuid()}/{LABEL}"], capture_output=True)
-    PLIST.unlink(missing_ok=True)
-    print("removed the launchd job")
+    for label in LABELS:
+        subprocess.run(["launchctl", "bootout", f"gui/{os.getuid()}/{label}"], capture_output=True)
+        (PLIST.parent / f"{label}.plist").unlink(missing_ok=True)
+    print("removed the launchd jobs")
     return 0
 
 
 # ---------------------------------------------------------------- the app's window onto the guard (26 Nov 2026)
 NUMBERS = {"swap_limit_gb": ("number", 1, 64), "threshold_gb": ("number", 5, 400), "critical_gb": ("number", 1, 100),
-           "heavy_min_free_gb": ("number", 0, 100), "session_warn_over": ("integer", 1, 50)}
+           "heavy_min_free_gb": ("number", 0, 100), "session_warn_over": ("integer", 1, 50),
+           "swap_warn_gb": ("number", 1, 64), "swap_hard_gb": ("number", 1, 64), "heavy_warn_free_gb": ("number", 0, 100),
+           "override_floor_gb": ("number", 0, 50), "wait_notify_min": ("integer", 1, 240),
+           "swap_hold_s": ("integer", 0, 900)}
 
 
 def editable() -> dict:
@@ -468,6 +674,7 @@ def editable() -> dict:
     import tiers
     out = {k: {"type": t, "min": lo, "max": hi, "choices": None} for k, (t, lo, hi) in NUMBERS.items()}
     out["pressure_limit"] = {"type": "choice", "min": None, "max": None, "choices": [2, 4]}
+    out["swap_needs_pressure"] = {"type": "bool", "min": None, "max": None, "choices": [True, False]}
     out["approved_tiers"] = {"type": "subset", "min": None, "max": None, "choices": list(tiers.TIERS)}
     out["approved_stop_kinds"] = {"type": "subset", "min": None, "max": None, "choices": list(machine.STOP_KINDS)}
     return out
@@ -491,6 +698,10 @@ def validated(key: str, value):
         if not ok or not spec["min"] <= value <= spec["max"]:
             raise ValueError(f"{key} must be {'a whole number' if kind == 'integer' else 'a number'} from {spec['min']} "
                              f"to {spec['max']}")
+        return value
+    if kind == "bool":
+        if not isinstance(value, bool):
+            raise ValueError(f"{key} must be true or false")
         return value
     if kind == "choice":
         if isinstance(value, bool) or value not in spec["choices"]:
@@ -621,6 +832,7 @@ def main() -> int:
     c = sub.add_parser("check")
     c.add_argument("--no-notify", action="store_true")
     c.set_defaults(fn=cmd_check)
+    sub.add_parser("tick").set_defaults(fn=cmd_tick)
     ln = sub.add_parser("line")
     ln.add_argument("--cached", action="store_true")
     ln.set_defaults(fn=cmd_line)
@@ -646,6 +858,9 @@ def main() -> int:
     cf = sub.add_parser("config")
     cf.add_argument("--json", action="store_true")
     cf.set_defaults(fn=cmd_config)
+    po = sub.add_parser("policy")
+    po.add_argument("--json", action="store_true")
+    po.set_defaults(fn=jsoncmd(cmd_policy))
     cs = sub.add_parser("config-set")
     cs.add_argument("key")
     cs.add_argument("value")

@@ -45,7 +45,7 @@ fn limit_for(args: &[&str]) -> Duration {
         // A clean of large caches is slow and must not be cut off half way.
         Some("manual-clean") => Duration::from_secs(30 * 60),
         // A full scan takes 16 to 49 s on a loaded Mac.
-        Some("catalog") => Duration::from_secs(180),
+        Some("catalog") | Some("policy") => Duration::from_secs(180),
         Some("config") | Some("config-set") => Duration::from_secs(20),
         _ => Duration::from_secs(60),
     }
@@ -270,6 +270,7 @@ mod tests {
     fn limits_fit_the_command() {
         assert_eq!(limit_for(&["config", "--json"]), Duration::from_secs(20));
         assert_eq!(limit_for(&["catalog", "--json"]), Duration::from_secs(180));
+        assert_eq!(limit_for(&["policy", "--json"]), Duration::from_secs(180));
         assert_eq!(limit_for(&["manual-clean", "--json"]), Duration::from_secs(1800));
         assert_eq!(limit_for(&["veto", "--json"]), Duration::from_secs(60));
     }

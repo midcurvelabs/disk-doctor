@@ -241,6 +241,17 @@ def t_icloud():
 
 # ---------------------------------------------------------------- old render versions (not rebuildable cheaply)
 def t_old_renders(run=False):
+    """Since 27 Nov 2026 in the guard (policy.py): prune_renders.sh's rule plus the live Desk check. Still a script-style
+    tier (it deletes its own list in run mode, file by file through the protections), so catalog.py is unchanged."""
+    import policy
+    rows = policy.t_old_renders(entry)
+    if run:
+        policy.delete_victims(rows)
+    return rows
+
+
+def t_old_renders_script(run=False):
+    """The 23 Nov tool, kept for comparison: `bash prune_renders.sh` (it has no Desk check)."""
     r = subprocess.run(["/bin/bash", str(STORAGE / "prune_renders.sh"), *(["--run"] if run else [])],
                        capture_output=True, text=True, timeout=600)
     out, cur = [], None
@@ -257,6 +268,12 @@ def t_old_renders(run=False):
         out.append(entry("prune_renders.sh", skip=f"failed rc {r.returncode}: {r.stderr.strip()[:200]}",
                          id="old-renders"))
     return out
+
+
+def t_media_work():
+    """work/ folders of delivered rik-media projects (policy.py)."""
+    import policy
+    return policy.t_media_work(entry)
 
 
 # ---------------------------------------------------------------- delivered shorts (deliver_cleanup.py)
@@ -296,8 +313,11 @@ TIERS = {
     "apps": ("App caches", "Web and app caches; each is skipped while its app is open.", t_apps),
     "icloud": ("iCloud Drive download cache", "Copies of iCloud Drive files, only while sync is caught up. They "
                "download again when opened.", t_icloud),
-    "old-renders": ("Superseded render versions", "NOT rebuildable cheaply. prune_renders.sh: keeps the newest version "
-                    "in projects that have a final.", t_old_renders),
+    "old-renders": ("Superseded render versions", "NOT rebuildable cheaply. Keeps the newest version in projects that "
+                    "have a final, anything hardlinked, under 20 MB, newer than a day, or shown in a live Desk round.",
+                    t_old_renders),
+    "media-work": ("Work folders of delivered projects", "Intermediates of a cut whose final/ holds a file, unchanged for "
+                   "3 days, not shown in a live Desk round. Rebuilding means re-running the edit.", t_media_work),
     "delivered-shorts": ("Delivered shorts' cut files", "Regenerable from the take. deliver_cleanup.py moves the cut "
                          "key with the cut.", t_delivered),
 }

@@ -123,6 +123,48 @@ export type GuardStatus = {
   approved_tiers: string[];
   mem: GuardMem;
   age_s: number;
+  /** 27 Nov 2026 additions (absent in an older state file). */
+  t?: number;
+  procs_t?: number;
+  warnings?: string[];
+  held_by_guard?: string[];
+  free_it?: string;
+  override?: GuardOverride | null;
+  sandisk_path?: string | null;
+  waits?: GuardWait[];
+  waiters?: GuardWaiter[];
+};
+
+/** The one override: refusals become warnings until `until` (unix seconds), except the disk floor. */
+export type GuardOverride = { set_at: number; until: number; minutes: number; why: string; by: string; left_min?: number };
+
+/** `disk_guard.py policy --json`: the storage policy's dry run. */
+export type PolicyEntry = { label: string; bytes: number; held_bytes: number; skip: string | null; paths: string[] };
+export type PolicyTier = { id: string; title: string; cost: string; approved: boolean; bytes: number; held_bytes: number; entries: PolicyEntry[] };
+export type PolicyRun = { at: string; free_gb: number; threshold_gb: number; tiers: PolicyTier[] };
+
+/** A render queue job the guard is holding back. */
+export type GuardWait = {
+  ticket: string;
+  label: string;
+  class: string;
+  since: number;
+  waited_min: number;
+  why: string[];
+  free_it: string;
+  session: string | null;
+};
+
+/** A `guard.py wait-for` process: a session waiting on a job, file, mount or the guard. */
+export type GuardWaiter = {
+  pid: number;
+  kind: string;
+  target: string;
+  until: string;
+  since: number;
+  session: string | null;
+  status?: string;
+  waited_min: number;
 };
 
 export type EditableSpec = {
@@ -214,6 +256,10 @@ export const api = {
   guardSetConfig: (key: string, value: unknown) =>
     invoke<GuardConfig>("guard_set_config", { key, value }),
   guardStop: (pid: number) => invoke<GuardStop>("guard_stop", { pid }),
+  guardPolicy: () => invoke<PolicyRun>("guard_policy"),
+  /** minutes 0 turns the override off. */
+  guardOverride: (minutes: number, why: string) =>
+    invoke<{ override: GuardOverride | null }>("guard_override", { minutes, why }),
   /** All categories, or only the named ones (`disk_guard.py catalog --json ID...`). */
   scanAll: (ids?: string[]) => invoke<CategoryResult[]>("scan_all", { ids: ids && ids.length > 0 ? ids : null }),
   scanOne: (id: string) => invoke<CategoryResult>("scan_one", { id }),

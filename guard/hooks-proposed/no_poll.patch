@@ -1,0 +1,34 @@
+--- /Users/rik/Documents/rik-code/projects/clip-desk/hooks/no_poll.py
++++ /Users/rik/Documents/rik-code/projects/clip-desk/hooks/no_poll.py (proposed)
+@@ -35,6 +35,9 @@
+                  "gmp-clip-builder", "gmp-clip-chore", "gmp-clip-critic"}
+ MAX_LOG_READS = 2
+ 
++# The one approved wait (27 Nov 2026, Rik): `guard.py wait-for job|file|mount|heavy|pid ...`, alone (no ; && | chaining),
++# usually with run_in_background. One process that exits when the condition holds; the app wakes the session.
++WAIT_FOR = re.compile(r"^\s*(?:\S*python3?\S*\s+(?:-B\s+)?)?\S*guard\.py\s+wait-for\s+(?:job|file|mount|heavy|pid)\b[^;&|`$()<>\n]*$")
+ SLEEP = re.compile(r"(?<![\w-])sleep\s+(\d+(?:\.\d+)?)")
+ LOOP = re.compile(r"(?<![\w-])(until|while)\b[^;]*;?\s*do\b.*\b(sleep|pgrep)\b", re.S)
+ POLL = re.compile(r"(?<![\w-])(pgrep|watch)\s|tail\s+(-\w*\s+)*-[a-zA-Z]*[fF]")
+@@ -44,7 +47,10 @@
+ WHY = ("Shorts rule (07_system/shorts-session-protocol.md, rule 6): no model polls. ")
+ FIX_WAIT = ("Run the long job in the foreground in ONE Bash call with timeout 600000 and `2>&1 | tail -20`, or, in the "
+             "orchestrator, start ONE background script (render_batch.sh / intake_batch.sh) with run_in_background and end "
+-            "the turn: the completion notification brings the result.")
++            "the turn: the completion notification brings the result. To wait for a queued job, a file, the SanDisk or "
++            "the guard, the orchestrator starts ONE `python3 ~/Documents/rik-code/projects/disk-doctor/guard/guard.py "
++            "wait-for job '<label>' --until done` (or `file <path> --stable 10s`, `mount sandisk`, `heavy`) with "
++            "run_in_background and ends the turn: it exits when the condition holds and wakes the thread.")
+ 
+ 
+ def deny(reason: str) -> None:
+@@ -129,6 +135,9 @@
+         return
+     agent_id = ev.get("agent_id") or "main"
+     agent_type = ev.get("agent_type") or ("main" if agent_id == "main" else "")
++    # The approved wait passes, except inside a builder, chore or critic (they never wait; rule 3 holds there)
++    if ev.get("tool_name") == "Bash" and WAIT_FOR.match(cmd) and agent_type not in NO_BACKGROUND:
++        return
+ 
+     # 1. Poll shapes.
+     m = SLEEP.search(cmd)
