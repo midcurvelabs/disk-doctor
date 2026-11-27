@@ -1315,6 +1315,14 @@ class Policy(unittest.TestCase):
                      "2026-11-02-live/renders/cut_v1.mp4", "2026-11-01-done/final/cut.mp4", "2026-11-01-done/source/take.mov"):
             self.assertTrue((self.media / "RikGPT" / keep).exists(), keep)
 
+    def test_a_hyperframes_project_inside_work_is_listed_as_kept_not_as_going(self):
+        hf = self.media / "RikGPT/2026-11-01-done/work/film/.hyperframes"
+        hf.mkdir(parents=True)
+        rows = self.policy.t_media_work(self.tiers.entry)
+        e = next(e for e in rows if e["label"] == "RikGPT/2026-11-01-done/work")
+        self.assertIn(".hyperframes", e["skip"] or "")
+        self.assertEqual(e["bytes"], 0)
+
     def test_a_round_with_prose_slashes_does_not_break_the_check(self):
         (self.desk / "rounds/b2-r1.json").write_text(json.dumps({"lede": "Decide: B and C / " + "x" * 300 + " / plan.md"}))
         self.assertTrue(self.policy.desk_live())

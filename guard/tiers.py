@@ -479,12 +479,15 @@ def apply(tier: str, log=print) -> None:
         if e.get("pre"):
             r = subprocess.run(e["pre"], capture_output=True, text=True, timeout=60)
             log(f"{tier}: {' '.join(e['pre'])} rc {r.returncode}")
+        gone = 0
         for p in e["paths"]:
             if not _safe(p) or p.is_symlink():
-                log(f"{tier}: refused unsafe path {p}")
+                log(f"{tier}: kept {p} ({refusal(p, derived=True) or 'a symlink'})")
                 continue
             try:
                 shutil.rmtree(p) if p.is_dir() else p.unlink()
+                gone += 1
             except OSError as err:
                 log(f"{tier}: could not remove {p}: {err}")
-        log(f"{tier}: removed {e['label']} ({len(e['paths'])} path(s))")
+        if gone:
+            log(f"{tier}: removed {e['label']} ({gone} path(s))")
