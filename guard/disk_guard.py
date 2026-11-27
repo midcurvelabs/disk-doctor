@@ -60,7 +60,8 @@ DEFAULTS = {"threshold_gb": 25, "critical_gb": 8, "renotify_hours": 3, "sandisk"
             # waits that report. These defaults keep the old behaviour; config.json sets the calibrated values.
             "swap_warn_gb": 8, "swap_hard_gb": 64, "swap_needs_pressure": False, "heavy_warn_free_gb": 8,
             "override_floor_gb": 3, "override_max_min": 240, "wait_notify_min": 5, "wait_renotify_min": 30,
-            "swap_hold_s": 0, "media_work_after_days": 3, "render_after_hours": 24, "desk_live_days": 7}
+            "swap_hold_s": 0, "media_work_after_days": 3, "render_after_hours": 24, "desk_live_days": 7,
+            "battery_warn_pct": 30, "battery_notify_min": 15}
 HISTORY_MAX_BYTES = 900_000          # about 3 days of 2-minute samples
 
 
@@ -220,7 +221,12 @@ def measure(cfg: dict) -> dict:
     if held_gb is not None:
         mem["swap_held_gb"] = held_gb
     held = machine.blockers(mem, free, cfg)
-    warns = machine.warnings(mem, free, cfg)
+    q = queue_state()
+    try:
+        pw = machine.power()
+    except Exception:
+        pw = {"source": "unknown", "pct": None, "state": "", "remaining": ""}
+    warns = machine.warnings(mem, free, cfg) + machine.power_warnings(pw, q["active"], cfg)
     ov = override_state()
     blockers = held
     if ov:
@@ -234,7 +240,7 @@ def measure(cfg: dict) -> dict:
             "swap_limit_gb": cfg["swap_limit_gb"],
             "sandisk_mounted": ssd is not None, "sandisk_path": ssd,
             "sandisk_free_gb": None if ssd_free is None else round(ssd_free, 1),
-            "queue": queue_state(), "approved_tiers": cfg["approved_tiers"]}
+            "queue": q, "power": pw, "approved_tiers": cfg["approved_tiers"]}
 
 
 def read_json(p: Path, default):
@@ -301,6 +307,12 @@ def status_line(m: dict) -> str:
     if m["sandisk_mounted"]:
         ssd = "SanDisk mounted" + (f" ({m['sandisk_free_gb']:.0f} GB free)" if m["sandisk_free_gb"] is not None else "")
     auto = ",".join(m["approved_tiers"]) or "off (notify only)"
+    pw = m.get("power") or {}
+    pstr = ""
+    if pw.get("source") == "battery":
+        pstr = f" | ON BATTERY {pw.get('pct')}%" + (f" ({pw['remaining']} left)" if pw.get("remaining") else "")
+    elif pw.get("source") == "ac":
+        pstr = " | power AC"
     w = m.get("waits") or []
     if w:
         qs += (f", {len(w)} held by the guard, longest {w[0]['waited_min']:.0f} min ('{w[0]['label']}'); wake: "
@@ -308,7 +320,7 @@ def status_line(m: dict) -> str:
     stamp = f"as of {m['at'][11:19]}"
     if m.get("procs_t") and m.get("t") and m["t"] - m["procs_t"] > 90:
         stamp += f", processes as of {datetime.fromtimestamp(m['procs_t']):%H:%M}"
-    return (f"{m['at'][:10]} {stamp} | {disk} | {memory_text(m)} | {ssd} | render queue {qs}"
+    return (f"{m['at'][:10]} {stamp} | {disk} | {memory_text(m)} | {ssd}{pstr} | render queue {qs}"
             f" | auto-clean {auto}")
 
 
@@ -405,6 +417,14 @@ def alerts(m: dict, cfg: dict, climb: str | None = None) -> None:
         if notify("Memory is over the limit", f"{', '.join(m['blockers'])}. Frees it: {m.get('free_it') or machine.stop_first(mem)}"):
             sent["memory"] = time.time()
     wait_alerts(m, cfg)
+    pw = m.get("power") or {}
+    on_battery_busy = pw.get("source") == "battery" and q["active"]
+    if due(sent, "battery", on_battery_busy, cfg["battery_notify_min"] / 60, gap_h=cfg["battery_notify_min"] / 60):
+        job = (q["running"] or q["waiting"])[0]
+        left = f", about {pw['remaining']} left" if pw.get("remaining") else ""
+        if notify("Plug in: a render is on battery",
+                  f"{pw.get('pct')}%{left} ({job}). Closing the lid or a flat battery sleeps the Mac and kills the render."):
+            sent["battery"] = time.time()
     if due(sent, "climb", climb is not None, 1) and "groups" in mem:
         big = max((k for k in mem["groups"] if k != "other"), key=lambda k: mem["groups"][k]["mem_gb"])
         if notify("Memory or disk is moving fast",
@@ -666,7 +686,7 @@ NUMBERS = {"swap_limit_gb": ("number", 1, 64), "threshold_gb": ("number", 5, 400
            "heavy_min_free_gb": ("number", 0, 100), "session_warn_over": ("integer", 1, 50),
            "swap_warn_gb": ("number", 1, 64), "swap_hard_gb": ("number", 1, 64), "heavy_warn_free_gb": ("number", 0, 100),
            "override_floor_gb": ("number", 0, 50), "wait_notify_min": ("integer", 1, 240),
-           "swap_hold_s": ("integer", 0, 900)}
+           "swap_hold_s": ("integer", 0, 900), "battery_warn_pct": ("integer", 0, 100)}
 
 
 def editable() -> dict:

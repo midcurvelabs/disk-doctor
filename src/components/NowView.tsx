@@ -91,6 +91,14 @@ function LiveLine({ g }: { g: GuardStatus }) {
           note={g.sandisk_mounted ? `${gb(g.sandisk_free_gb)} GB free` : ""}
           warn={!g.sandisk_mounted}
         />
+        {g.power && g.power.source !== "unknown" && (
+          <Row
+            k="Power"
+            v={g.power.source === "battery" ? `on battery, ${g.power.pct ?? "?"}%` : "plugged in"}
+            note={g.power.source === "battery" ? (g.power.remaining ? `${g.power.remaining} left` : "") : g.power.pct !== null ? `${g.power.pct}%` : ""}
+            warn={g.power.source === "battery" && (q.running.length + q.waiting.length > 0 || (g.power.pct ?? 100) < 30)}
+          />
+        )}
         <Row
           k="Render queue"
           v={`${q.running.length} running, ${q.waiting.length} waiting`}

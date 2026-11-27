@@ -34,6 +34,7 @@ const status = (): GuardStatus => ({
   free_it: q.has("refused") ? "close tabs in or quit Chrome: 8.8 GB" : "",
   override: previewOverride,
   sandisk_path: "/Volumes/SandiskSSD-Media",
+  power: q.has("battery") ? { source: "battery", pct: 24, state: "discharging", remaining: "1:05" } : { source: "ac", pct: 75, state: "charging", remaining: "" },
   waits: q.has("refused")
     ? [{ ticket: "1795799533-0067834", label: "rikgpt|115-claude-learns-my-notes|intake cfr", class: "heavy",
          since: Date.now() / 1000 - 1500, waited_min: 25, why: ["swap 14.6 GB (limit 14, held 2 min)"],

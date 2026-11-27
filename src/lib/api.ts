@@ -133,6 +133,7 @@ export type GuardStatus = {
   sandisk_path?: string | null;
   waits?: GuardWait[];
   waiters?: GuardWaiter[];
+  power?: { source: "ac" | "battery" | "unknown"; pct: number | null; state: string; remaining: string };
 };
 
 /** The one override: refusals become warnings until `until` (unix seconds), except the disk floor. */
