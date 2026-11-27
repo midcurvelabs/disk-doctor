@@ -74,6 +74,32 @@ def quick() -> dict:
             "pressure_name": PRESSURE.get(level, str(level)), "free_pct": free_pct, "ram_gb": ram}
 
 
+def power() -> dict:
+    """Power source and battery (pmset, about 0.04 s). Why (27 Nov 2026): 8 of the 13 real render failures in the guard's
+    first day were the Mac sleeping on battery (lid closed, or the battery at 3%), none were memory.
+    DISK_GUARD_FAKE_POWER ("battery,24" or "ac,80") is for tests."""
+    fake = os.environ.get("DISK_GUARD_FAKE_POWER")
+    if fake:
+        src, _, pct = fake.partition(",")
+        return {"source": src, "pct": int(pct) if pct else None, "state": "fake", "remaining": ""}
+    out = sh("/usr/bin/pmset", "-g", "batt")
+    source = "battery" if "Battery Power" in out else "ac" if "AC Power" in out else "unknown"
+    m = re.search(r"(\d+)%;\s*([^;]+);\s*(\d+:\d+)?", out)
+    return {"source": source, "pct": int(m.group(1)) if m else None, "state": m.group(2).strip() if m else "",
+            "remaining": (m.group(3) or "") if m else ""}
+
+
+def power_warnings(pw: dict, queue_active: bool, cfg: dict) -> list[str]:
+    """On battery: always say so while renders are queued, and below battery_warn_pct even when none are."""
+    if pw.get("source") != "battery":
+        return []
+    pct = pw.get("pct")
+    low = pct is not None and pct < cfg.get("battery_warn_pct", 30)
+    if not (low or queue_active):
+        return []
+    return [f"on battery {pct}%: plug in before a render (a closed lid or a flat battery sleeps the Mac and kills it)"]
+
+
 def settled(mem: dict, limit: int, pause: float = 2.0) -> dict:
     """macOS can flip to "warning" for a few seconds, for example while many processes start and stop (seen 26 Nov at
     8.6 GB swap, gone seconds later). A warning counts only if it holds across three readings; critical counts at once."""

@@ -760,7 +760,7 @@ class ConfigCommands(unittest.TestCase):
                                                           "heavy_min_free_gb", "session_warn_over", "approved_tiers",
                                                           "approved_stop_kinds", "swap_warn_gb", "swap_hard_gb",
                                                           "heavy_warn_free_gb", "override_floor_gb", "wait_notify_min",
-                                                          "swap_needs_pressure", "swap_hold_s"]))
+                                                          "swap_needs_pressure", "swap_hold_s", "battery_warn_pct"]))
         self.assertEqual(doc["editable"]["swap_limit_gb"], {"type": "number", "min": 1, "max": 64, "choices": None})
         self.assertEqual(doc["editable"]["pressure_limit"]["choices"], [2, 4])
 
@@ -1312,6 +1312,28 @@ class Policy(unittest.TestCase):
     def test_a_round_with_prose_slashes_does_not_break_the_check(self):
         (self.desk / "rounds/b2-r1.json").write_text(json.dumps({"lede": "Decide: B and C / " + "x" * 300 + " / plan.md"}))
         self.assertTrue(self.policy.desk_live())
+
+
+class Power(GuardBox):
+    def test_real_pmset_reads(self):
+        pw = machine.power()
+        self.assertIn(pw["source"], ("ac", "battery", "unknown"))
+
+    def test_battery_warns_while_renders_are_queued_or_it_is_low_and_never_refuses(self):
+        c = {**CFG, "battery_warn_pct": 30}
+        self.assertEqual(machine.power_warnings({"source": "ac", "pct": 5}, True, c), [])
+        self.assertEqual(machine.power_warnings({"source": "battery", "pct": 80}, False, c), [])
+        self.assertIn("on battery 80%", machine.power_warnings({"source": "battery", "pct": 80}, True, c)[0])
+        self.assertIn("on battery 12%", machine.power_warnings({"source": "battery", "pct": 12}, False, c)[0])
+        r = self.g("can-start", "heavy", extra={"DISK_GUARD_FAKE_POWER": "battery,12"})
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertIn("on battery 12%", r.stdout)
+
+    def test_the_tick_line_says_on_battery(self):
+        r = subprocess.run([sys.executable, "-B", str(GUARD / "disk_guard.py"), "tick"], capture_output=True, text=True,
+                           env={**os.environ, **QUIET, **self.env, "DISK_GUARD_FAKE_POWER": "battery,41"}, timeout=30)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("ON BATTERY 41%", (self.box / "state/status").read_text())
 
 
 class LiveMount(unittest.TestCase):
