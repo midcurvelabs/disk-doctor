@@ -1336,6 +1336,25 @@ class Power(GuardBox):
         self.assertIn("ON BATTERY 41%", (self.box / "state/status").read_text())
 
 
+class IdleSlot(GuardBox):
+    def test_an_empty_slot_with_waiting_jobs_shows_in_the_line_and_clears_when_one_runs(self):
+        owner = subprocess.Popen(["sleep", "30"])
+        try:
+            t = self.ticket(owner.pid, label="gmp|EP41 S2|segment mix")
+            st = self.box / "state/idle_slot.json"
+            st.write_text(json.dumps({"since": time.time() - 300, "reason": "load 88.5 >= 12", "reason_t": time.time()}))
+            env = {**os.environ, **QUIET, **self.env}
+            subprocess.run([sys.executable, "-B", str(GUARD / "disk_guard.py"), "tick"], env=env, timeout=30, check=True)
+            line = (self.box / "state/status").read_text()
+            self.assertIn("NOTHING RENDERING for 5 min (load 88.5 >= 12)", line)
+            t.write_text(t.read_text().replace("state=waiting", "state=running"))
+            subprocess.run([sys.executable, "-B", str(GUARD / "disk_guard.py"), "tick"], env=env, timeout=30, check=True)
+            self.assertNotIn("NOTHING RENDERING", (self.box / "state/status").read_text())
+            self.assertFalse(st.exists())
+        finally:
+            owner.kill()
+
+
 class LiveMount(unittest.TestCase):
     def test_a_drive_mounted_under_a_numbered_name_counts_as_mounted(self):
         self.assertIsNone(disk_guard.mounted_path("/Volumes/no-such-drive-27nov"))
