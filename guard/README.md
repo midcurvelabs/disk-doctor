@@ -19,7 +19,7 @@ Notifications (each repeats every 3 hours while true, never twice within 30 minu
 - disk under 25 GB; a second one under 8 GB
 - SanDisk missing while the render queue has a job
 - memory over the limit, with what to stop first
-- swap up 2 GB, or disk down 5 GB, within 10 minutes (at most hourly)
+- swap up 2 GB, or disk down 5 GB, within 10 minutes (at most hourly); a disk drop names the largest recently changed file and what holds it open (next section)
 - more than 6 live Claude sessions, naming those quiet for 30 minutes
 
 History: `~/.local/state/disk-guard/history.jsonl`, about 3 days. Log: `~/Library/Logs/disk-guard.log` (a line on change, else every 30 minutes). All limits are in `config.json`.
@@ -27,6 +27,20 @@ History: `~/.local/state/disk-guard/history.jsonl`, about 3 days. Log: `~/Librar
 Memory is the **footprint** that Activity Monitor shows, which includes compressed and swapped pages. RSS leaves those out and reads several times too low here. The JSON has both.
 
 macOS can report pressure "warning" for a few seconds when many processes start or stop. A warning counts only if it holds across three readings over 4 s. "Critical" counts at once.
+
+## Disk falling fast: which file (3 Dec 2026)
+
+On 3 Dec a session's shell loop appended a `.txt` file to itself (`cat *.txt >> out.txt` with the output inside the glob). It reached 46 GB in 10 minutes and the disk went from 17.6 to 1.4 GB free. The guard saw the drop but could only say "largest group: web browsers", so finding the file took a manual search.
+
+When the existing fast-disk trigger fires (`disk_drop_gb`, 5 GB within `jump_window_min`, 10 min), `check` now runs `growth.py`: one `find` per folder in `growth_roots` (`~/Documents`, `~/Downloads`) for files over `growth_min_mb` (500) written within the window, skipping `node_modules`, `.git`, `.next` and `.venv` (a scan of `~/Documents` takes about 6 s, 16 s without that), bounded by `growth_budget_s` (15 s; whatever was found by then counts, and the text says when the scan ran out of time). For the largest three it asks `lsof` who holds them open and names the Claude session above that process. The result goes to:
+
+- the **"Memory or disk is moving fast" notification** ("Growing: ~/Documents/x/out.txt is 46.1 GB, written 8s ago, +9.0 GB in 2 min, held open by bash (pid 4242) in session '...'"),
+- the **status line** (`DISK FALLING, as of 12:14: ...`, after the free-disk figure),
+- **`status.json`** under `growth` (`files[]` with `path`, `size_gb`, `age_s`, `holders`, `session`, and `grew_gb` / `since_s` when the previous scan saw the same file; `roots`, `took_s`, `timed_out`) and `disk_drop_gb`.
+
+The 20 s tick and the checks that see no new drop keep showing it for `growth_keep_min` (30 min), with sizes read again; a file that is gone drops out. If the scan finds nothing it says so ("no file over 500 MB changed in Documents and Downloads ..."), which means the growth is elsewhere (swap files, caches, the Library). A swap climb alone does not scan.
+
+**Notify-only.** `growth.py` only reads: no delete, truncate, move or stop, and a test checks the source for that. There is no new cleanup tier. Whoever owns the session (or Rik) removes the file. Config keys (all optional, defaults in `disk_guard.py`): `growth_roots`, `growth_min_mb`, `growth_budget_s`, `growth_keep_min`. Tests: `GrowthFinder` in `tests/test_guard.py`.
 
 ## Guard v2 (27 Nov 2026, branch guard-v2-calibrate-wait-policy)
 

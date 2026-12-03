@@ -39,6 +39,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 sys.dont_write_bytecode = True
 
+import growth  # noqa: E402
 import machine  # noqa: E402
 
 STATE = Path(os.environ.get("DISK_GUARD_STATE", Path.home() / ".local/state/disk-guard"))
@@ -61,7 +62,10 @@ DEFAULTS = {"threshold_gb": 25, "critical_gb": 8, "renotify_hours": 3, "sandisk"
             "swap_warn_gb": 8, "swap_hard_gb": 64, "swap_needs_pressure": False, "heavy_warn_free_gb": 8,
             "override_floor_gb": 3, "override_max_min": 240, "wait_notify_min": 5, "wait_renotify_min": 30,
             "swap_hold_s": 0, "media_work_after_days": 3, "render_after_hours": 24, "desk_live_days": 7,
-            "battery_warn_pct": 30, "battery_notify_min": 15, "idle_slot_notify_min": 3}
+            "battery_warn_pct": 30, "battery_notify_min": 15, "idle_slot_notify_min": 3,
+            # 3 Dec 2026: when disk falls fast, name the largest recently changed file (growth.py; reads only)
+            "growth_roots": ["~/Documents", "~/Downloads"], "growth_min_mb": 500, "growth_budget_s": 15,
+            "growth_keep_min": 30}
 HISTORY_MAX_BYTES = 2_600_000        # about 14 days of 2-minute samples (27 Nov 2026: enough to recalibrate the limits)
 
 
@@ -323,6 +327,8 @@ def status_line(m: dict) -> str:
     stamp = f"as of {m['at'][11:19]}"
     if m.get("procs_t") and m.get("t") and m["t"] - m["procs_t"] > 90:
         stamp += f", processes as of {datetime.fromtimestamp(m['procs_t']):%H:%M}"
+    if m.get("growth"):
+        disk += f" | DISK FALLING, as of {m['growth']['at'][11:16]}: {growth.text(m['growth'])}"
     return (f"{m['at'][:10]} {stamp} | {disk} | {memory_text(m)} | {ssd}{pstr} | render queue {qs}"
             f" | auto-clean {auto}")
 
@@ -390,6 +396,8 @@ def record(m: dict, cfg: dict) -> str | None:
         return None
     jump = mem["swap_used_gb"] - min(r["swap_gb"] for r in recent)
     drop = max(r["free_gb"] for r in recent) - m["free_gb"]
+    if drop >= cfg["disk_drop_gb"]:
+        m["disk_drop_gb"] = round(drop, 1)               # tells check() to look for the file (growth.py)
     if jump >= cfg["swap_jump_gb"]:
         return f"Swap grew {jump:.1f} GB in {cfg['jump_window_min']} min, now {mem['swap_used_gb']} GB."
     if drop >= cfg["disk_drop_gb"]:
@@ -436,8 +444,10 @@ def alerts(m: dict, cfg: dict, climb: str | None = None) -> None:
             sent["battery"] = time.time()
     if due(sent, "climb", climb is not None, 1) and "groups" in mem:
         big = max((k for k in mem["groups"] if k != "other"), key=lambda k: mem["groups"][k]["mem_gb"])
-        if notify("Memory or disk is moving fast",
-                  f"{climb} Largest group: {machine.GROUPS[big]}, {mem['groups'][big]['mem_gb']} GB."):
+        body = f"{climb} Largest group: {machine.GROUPS[big]}, {mem['groups'][big]['mem_gb']} GB."
+        if m.get("growth") and m.get("disk_drop_gb"):
+            body = f"{climb} Growing: {growth.text(m['growth'])}. Largest memory group: {machine.GROUPS[big]}, {mem['groups'][big]['mem_gb']} GB."
+        if notify("Memory or disk is moving fast", body):
             sent["climb"] = time.time()
     live = mem.get("sessions", [])
     if due(sent, "sessions", len(live) > cfg["session_warn_over"], every):
@@ -579,6 +589,9 @@ def cmd_tick(_a) -> int:
         m["procs_t"] = prev["procs_t"]
         m["stop_first"] = prev.get("stop_first", "")
         m["free_it"] = machine.free_it(m["mem"], m["free_gb"], cfg) if m["held_by_guard"] else ""
+    g = growth.carry(prev.get("growth"), cfg)
+    if g:
+        m["growth"] = g
     with_waits(m)
     if read_json(STATE / "status.json", {}).get("procs_t", 0) > m.get("procs_t", 0) + 1:
         return 0                         # a check wrote a newer picture meanwhile: keep it, the next tick merges it
@@ -591,6 +604,16 @@ def cmd_check(a) -> int:
     m = with_waits(full(cfg, measure(cfg), keep_samples=True))
     remember_swap(m["swap_used_gb"])
     climb = record(m, cfg)
+    prev_growth = read_json(STATE / "status.json", {}).get("growth")
+    m["growth"] = None
+    if m.get("disk_drop_gb"):
+        try:
+            m["growth"] = growth.scan(cfg, m["mem"].get("sessions"), prev_growth)
+            log(f"disk drop {m['disk_drop_gb']} GB: {growth.text(m['growth'])} (scan {m['growth']['took_s']} s)")
+        except Exception as err:
+            log(f"growth scan failed: {type(err).__name__}: {err}")
+    if m["growth"] is None:
+        m["growth"] = growth.carry(prev_growth, cfg)
     line = save(m)                       # state and alerts first: a cleanup can take minutes on a busy machine
     if not a.no_notify:
         alerts(m, cfg, climb)
@@ -600,7 +623,7 @@ def cmd_check(a) -> int:
         after = auto_clean(m, cfg, not a.no_notify)
         if after is not m:               # cleanup ran: show the new free space without listing processes again
             after["mem"] = {**m["mem"], **after["mem"]}
-            for k in ("stop_first", "procs_t", "free_it", "waits", "waiters"):
+            for k in ("stop_first", "procs_t", "free_it", "waits", "waiters", "growth", "disk_drop_gb"):
                 if k in m:
                     after[k] = m[k]
             log_if_news(after, save(after))
@@ -616,7 +639,9 @@ def cmd_line(a) -> int:
         except OSError:
             pass
     cfg = config()
-    print(save(with_waits(full(cfg, measure(cfg)))))
+    m = with_waits(full(cfg, measure(cfg)))
+    m["growth"] = growth.carry(read_json(STATE / "status.json", {}).get("growth"), cfg)
+    print(save(m))
     return 0
 
 

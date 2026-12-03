@@ -1369,6 +1369,121 @@ class IdleSlot(GuardBox):
             owner.kill()
 
 
+class GrowthFinder(GuardBox):
+    """3 Dec 2026: when disk falls fast the guard names the largest recently changed file and who holds it open. It only
+    looks: every test checks the file is still there, untouched."""
+    def setUp(self):
+        super().setUp()
+        import growth
+        self.growth = growth
+        self.root = self.box / "docs"
+        self.root.mkdir()
+        self.big = self.root / "out.txt"
+        self.big.write_bytes(b"x" * 3_000_000)
+        self.mid = self.root / "mid.txt"
+        self.mid.write_bytes(b"x" * 2_000_000)
+        self.old = self.root / "old.bin"
+        self.old.write_bytes(b"x" * 9_000_000)
+        os.utime(self.old, (time.time() - 3600, time.time() - 3600))
+        (self.root / "tiny.txt").write_bytes(b"x" * 100)
+        self.cfg_gr = {**CFG, "growth_roots": [str(self.root)], "growth_min_mb": 1, "growth_budget_s": 10,
+                       "jump_window_min": 10}
+        self.holder = subprocess.Popen([sys.executable, "-c",
+                                        "import sys,time; f=open(sys.argv[1],'ab'); print('ready',flush=True); time.sleep(60)",
+                                        str(self.big)], stdout=subprocess.PIPE, text=True)
+        self.holder.stdout.readline()
+
+    def tearDown(self):
+        self.holder.kill()
+        self.holder.wait()
+        self.holder.stdout.close()
+        super().tearDown()
+
+    def test_scan_names_the_largest_recent_file_and_the_process_holding_it(self):
+        g = self.growth.scan(self.cfg_gr)
+        self.assertEqual([f["path"] for f in g["files"]], [str(self.big), str(self.mid)])
+        top = g["files"][0]
+        self.assertIn(self.holder.pid, [h["pid"] for h in top["holders"]])
+        self.assertEqual(g["files"][1]["holders"], [])
+        said = self.growth.text(g)
+        self.assertIn("out.txt", said)
+        self.assertIn(f"pid {self.holder.pid}", said)
+        self.assertIn("+1 more", said)
+        self.assertFalse(g["timed_out"])
+
+    def test_the_holders_session_is_named_when_it_sits_under_a_known_session(self):
+        me = os.getpid()
+        row = {"pid": me, "title": "runaway loop thread"}
+        self.assertEqual(self.growth.owner_session(self.holder.pid, [row]), "runaway loop thread")
+        self.assertIsNone(self.growth.owner_session(self.holder.pid, [{"pid": 1999999, "title": "other"}]))
+
+    def test_nothing_found_says_so_and_a_vanished_file_drops_out(self):
+        g = self.growth.scan({**self.cfg_gr, "growth_min_mb": 100})
+        self.assertEqual(g["files"], [])
+        self.assertIn("no file over 100 MB changed", self.growth.text(g))
+        g = self.growth.scan(self.cfg_gr)
+        self.mid.unlink()
+        self.big.unlink()
+        self.assertIsNone(self.growth.carry(g, self.cfg_gr))
+        stale = {**g, "t": time.time() - 3 * 3600}
+        self.assertIsNone(self.growth.carry(stale, self.cfg_gr))
+
+    def test_the_second_scan_says_how_much_the_file_grew(self):
+        first = self.growth.scan(self.cfg_gr)
+        first["t"] -= 120
+        with self.big.open("ab") as fh:
+            fh.write(b"y" * 30_000_000)
+        again = self.growth.scan(self.cfg_gr, prev=first)
+        top = again["files"][0]
+        self.assertGreater(top["grew_gb"], 0)
+        self.assertGreaterEqual(top["since_s"], 120)
+        self.assertIn("in 2 min", self.growth.text(again))
+
+    def _check(self, free, with_history=True):
+        if with_history:
+            row = {"t": int(time.time()) - 300, "free_gb": 40.0, "swap_gb": 5.0, "pressure": 1, "queue_active": False,
+                   "groups": {}}
+            (self.box / "state/history.jsonl").write_text(json.dumps(row) + "\n")
+        self.cfg.write_text(json.dumps(self.cfg_gr))
+        env = {**os.environ, **QUIET, **self.env, "DISK_GUARD_FAKE_FREE_GB": str(free)}
+        return subprocess.run([sys.executable, "-B", str(GUARD / "disk_guard.py"), "check"], capture_output=True,
+                              text=True, env=env, timeout=120)
+
+    def test_a_fast_disk_drop_puts_the_file_in_the_notification_the_status_line_and_status_json(self):
+        r = self._check(free=10)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("Memory or disk is moving fast", r.stdout)
+        self.assertIn("out.txt", r.stdout.split("Memory or disk is moving fast")[1].split("\n")[0])
+        doc = json.loads((self.box / "state/status.json").read_text())
+        self.assertEqual(Path(doc["growth"]["files"][0]["path"]).name, "out.txt")
+        self.assertIn(self.holder.pid, [h["pid"] for h in doc["growth"]["files"][0]["holders"]])
+        line = (self.box / "state/status").read_text()
+        self.assertIn("DISK FALLING", line)
+        self.assertIn("out.txt", line)
+        self.assertIn(f"pid {self.holder.pid}", line)
+        # the 20 s tick keeps showing it, and a quiet check right after (no new drop) keeps it too
+        env = {**os.environ, **QUIET, **self.env, "DISK_GUARD_FAKE_FREE_GB": "10"}
+        subprocess.run([sys.executable, "-B", str(GUARD / "disk_guard.py"), "tick"], env=env, timeout=60, check=True)
+        self.assertIn("out.txt", (self.box / "state/status").read_text())
+        # notify-only: nothing was deleted, truncated or stopped
+        self.assertEqual(self.big.stat().st_size, 3_000_000)
+        self.assertEqual(self.mid.stat().st_size, 2_000_000)
+        self.assertEqual(self.old.stat().st_size, 9_000_000)
+        self.assertIsNone(self.holder.poll())
+
+    def test_no_drop_means_no_scan(self):
+        r = self._check(free=40.0)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        doc = json.loads((self.box / "state/status.json").read_text())
+        self.assertIsNone(doc.get("growth"))
+        self.assertNotIn("DISK FALLING", (self.box / "state/status").read_text())
+
+    def test_the_module_cannot_delete_anything(self):
+        src = (GUARD / "growth.py").read_text()
+        for word in ("unlink", "rmtree", "os.remove", "os.truncate", "kill(", "send_signal", "-delete", "-exec", "rename"):
+            self.assertNotIn(word, src.replace("proc.kill()", "").replace("killed", ""), word)
+
+
 class LiveMount(unittest.TestCase):
     def test_a_drive_mounted_under_a_numbered_name_counts_as_mounted(self):
         self.assertIsNone(disk_guard.mounted_path("/Volumes/no-such-drive-27nov"))
