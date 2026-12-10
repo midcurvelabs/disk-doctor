@@ -124,10 +124,15 @@ pub async fn clean(ids: Vec<String>, dry_run: bool) -> Result<Value, String> {
     .await
 }
 
-/// The guard's `status.json` plus `age_s`.
+/// The guard's `status.json` plus `age_s`. With the bundled guard (a download, no launchd job)
+/// a missing or old state is measured first; with a source checkout this only reads the file.
 #[tauri::command]
-pub fn guard_status() -> Result<Value, String> {
-    guard::read_status()
+pub async fn guard_status() -> Result<Value, String> {
+    blocking(|| {
+        guard::refresh_state_if_stale(guard::BUNDLED_STATE_MAX_AGE_S);
+        guard::read_status()
+    })
+    .await
 }
 
 /// Asks the guard for a fresh check (`disk_guard.py line`), then returns the state.

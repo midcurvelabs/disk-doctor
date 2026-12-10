@@ -71,6 +71,9 @@ pub fn run() {
             commands::empty_trash,
         ])
         .setup(|app| {
+            // A download has no source checkout: then the guard copy inside the bundle is used.
+            guard::use_bundled_guard_if_needed(app.path().resource_dir().ok().map(|d| d.join("guard")));
+
             // Build the tray menu.
             let show_item = MenuItem::with_id(app, "show", "Show Disk Doctor", true, None::<&str>)?;
             let scan_item = MenuItem::with_id(app, "scan", "Re-scan", true, None::<&str>)?;
@@ -127,6 +130,8 @@ pub fn run() {
             let tray_handle = tray.clone();
             tauri::async_runtime::spawn(async move {
                 loop {
+                    // Bundled guard only: no launchd job writes the state, so measure when it is old.
+                    let _ = tokio::task::spawn_blocking(|| guard::refresh_state_if_stale(guard::BUNDLED_STATE_MAX_AGE_S)).await;
                     let status = guard::read_status().ok();
                     let title = tokio::task::spawn_blocking(move || {
                         let fallback = disk::df_free_bytes().map(|b| b as f64 / 1_073_741_824.0).unwrap_or(0.0);

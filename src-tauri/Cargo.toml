@@ -1,6 +1,6 @@
 [package]
 name = "disk-doctor"
-version = "0.1.0"
+version = "0.2.0"
 description = "CleanMyMac for the vibe coding era."
 authors = ["Rik <rikkert.eth@gmail.com>"]
 edition = "2021"

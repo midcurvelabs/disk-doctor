@@ -1,7 +1,7 @@
 {
   "$schema": "../node_modules/@tauri-apps/cli/config.schema.json",
   "productName": "Disk Doctor",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "identifier": "com.midcurved.diskdoctor",
   "build": {
     "beforeDevCommand": "pnpm dev",
@@ -45,6 +45,9 @@
       "icons/icon.png",
       "icons/icon.icns"
     ],
+    "resources": {
+      "../guard/*.py": "guard/"
+    },
     "category": "DeveloperTool",
     "shortDescription": "Audit and clean agent-era developer cruft.",
     "longDescription": "Disk Doctor is a macOS menubar app that finds and removes caches the generic Mac cleaners miss: Claude Code VMs, opencode snapshots, node_modules across many projects, Ollama models, Electron app partitions, Xcode caches, and more.",
