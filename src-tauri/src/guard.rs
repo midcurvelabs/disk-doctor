@@ -9,19 +9,117 @@ use serde_json::Value;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime};
 
-const PYTHON: &str = "/usr/local/bin/python3";
+/// Where Python 3 may live, in order of preference. The first one that exists runs the guard;
+/// the last is the one macOS ships with the Xcode Command Line Tools.
+const PYTHONS: [&str; 3] = ["/usr/local/bin/python3", "/opt/homebrew/bin/python3", "/usr/bin/python3"];
+
+/// The first path of `candidates` that is a file, else the last one (so the error names a real place to look).
+fn first_existing(candidates: &[&str]) -> PathBuf {
+    candidates
+        .iter()
+        .map(Path::new)
+        .find(|p| p.is_file())
+        .unwrap_or_else(|| Path::new(candidates[candidates.len() - 1]))
+        .to_path_buf()
+}
+
+/// The Python that runs the guard.
+fn python() -> PathBuf {
+    first_existing(&PYTHONS)
+}
+
+/// The guard folder of a source checkout, where the launchd guard also runs from.
+fn source_guard_dir() -> PathBuf {
+    dirs::home_dir()
+        .unwrap_or_default()
+        .join("Documents/rik-code/projects/disk-doctor/guard")
+}
 
 /// The guard folder. `DISK_GUARD_DIR` overrides the default.
 pub fn guard_dir() -> PathBuf {
     std::env::var_os("DISK_GUARD_DIR")
         .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            dirs::home_dir()
-                .unwrap_or_default()
-                .join("Documents/rik-code/projects/disk-doctor/guard")
-        })
+        .unwrap_or_else(source_guard_dir)
+}
+
+/// Which guard this run talks to.
+#[derive(Debug, PartialEq, Eq)]
+pub enum GuardHome {
+    /// `DISK_GUARD_DIR` is set: use it as given.
+    Env,
+    /// The source checkout (the folder the launchd guard runs from).
+    Source,
+    /// The copy inside the app bundle, for a Mac with no checkout.
+    Bundled(PathBuf),
+}
+
+/// Picks the guard: the environment first, then a source checkout, then the copy inside the app.
+/// With neither a checkout nor a bundled copy the answer stays `Source`, so the error names that folder.
+pub fn pick_guard(env_set: bool, source: &Path, bundled: Option<&Path>) -> GuardHome {
+    if env_set {
+        return GuardHome::Env;
+    }
+    if source.join("disk_guard.py").is_file() {
+        return GuardHome::Source;
+    }
+    match bundled {
+        Some(b) if b.join("disk_guard.py").is_file() => GuardHome::Bundled(b.to_path_buf()),
+        _ => GuardHome::Source,
+    }
+}
+
+/// Called once at start, before any guard call. On a Mac with no source checkout the app
+/// uses the guard copy in its own bundle (`bundled`), and keeps that guard's config in
+/// Application Support, since the bundle must not be written to. Nothing in that config is
+/// approved for unattended runs, and no launchd job is installed: every clean is a click.
+/// On a Mac with the checkout nothing changes.
+pub fn use_bundled_guard_if_needed(bundled: Option<PathBuf>) {
+    let env_set = std::env::var_os("DISK_GUARD_DIR").is_some();
+    if let GuardHome::Bundled(dir) = pick_guard(env_set, &source_guard_dir(), bundled.as_deref()) {
+        BUNDLED.store(true, Ordering::Relaxed);
+        std::env::set_var("DISK_GUARD_DIR", &dir);
+        if std::env::var_os("DISK_GUARD_CONFIG").is_none() {
+            if let Some(data) = dirs::data_dir() {
+                std::env::set_var("DISK_GUARD_CONFIG", data.join("disk-doctor/guard-config.json"));
+            }
+        }
+    }
+}
+
+/// True when this run uses the guard copy inside the app bundle.
+static BUNDLED: AtomicBool = AtomicBool::new(false);
+/// One state refresh at a time.
+static REFRESH: Mutex<()> = Mutex::new(());
+
+/// With the bundled guard the state file counts as old after this many seconds (the launchd guard writes every 2 minutes).
+pub const BUNDLED_STATE_MAX_AGE_S: u64 = 120;
+
+pub fn is_bundled() -> bool {
+    BUNDLED.load(Ordering::Relaxed)
+}
+
+/// True when a state of this age (None: no state file) must be measured again.
+fn state_is_stale(age_s: Option<u64>, max_age_s: u64) -> bool {
+    age_s.map_or(true, |a| a > max_age_s)
+}
+
+/// With the bundled guard no launchd job writes the state file, so the app asks for a fresh
+/// measurement (`disk_guard.py line`: it measures and writes the state, nothing else) when the
+/// file is missing or older than `max_age_s`. With a source checkout this does nothing: there
+/// the launchd guard is the only writer.
+pub fn refresh_state_if_stale(max_age_s: u64) {
+    if !is_bundled() {
+        return;
+    }
+    let _one = REFRESH.lock();
+    let age = read_status().ok().and_then(|s| s.get("age_s").and_then(Value::as_u64));
+    if state_is_stale(age, max_age_s) {
+        let _ = run_raw("disk_guard.py", &["line"], None);
+    }
 }
 
 /// The guard's state folder. `DISK_GUARD_STATE` overrides the default.
@@ -67,7 +165,7 @@ pub fn run_raw(script: &str, args: &[&str], stdin: Option<&str>) -> Result<Outpu
     let mut full: Vec<&str> = vec!["-B", &path_text];
     full.extend_from_slice(args);
     let what = format!("{script} {}", args.first().copied().unwrap_or(""));
-    run_program(Path::new(PYTHON), &full, stdin, limit_for(args), what.trim())
+    run_program(&python(), &full, stdin, limit_for(args), what.trim())
         .map_err(|e| if e.starts_with("cannot start") { format!("{e} ({})", path.display()) } else { e })
 }
 
@@ -264,6 +362,43 @@ mod tests {
         assert_eq!(out.code, 3);
         assert_eq!(out.stdout, "hello");
         assert_eq!(out.stderr.trim(), "err");
+    }
+
+    #[test]
+    fn the_guard_is_picked_env_first_then_checkout_then_bundle() {
+        let tmp = std::env::temp_dir().join(format!("dd-pick-guard-{}", std::process::id()));
+        let (source, bundled, empty) = (tmp.join("source"), tmp.join("bundled"), tmp.join("empty"));
+        for d in [&source, &bundled, &empty] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(source.join("disk_guard.py"), "").unwrap();
+        std::fs::write(bundled.join("disk_guard.py"), "").unwrap();
+        // The environment wins over everything.
+        assert_eq!(pick_guard(true, &source, Some(&bundled)), GuardHome::Env);
+        // A checkout wins over the bundle: on the Mac that runs the launchd guard nothing changes.
+        assert_eq!(pick_guard(false, &source, Some(&bundled)), GuardHome::Source);
+        // No checkout: the copy inside the app.
+        assert_eq!(pick_guard(false, &empty, Some(&bundled)), GuardHome::Bundled(bundled.clone()));
+        // Neither: stay on the checkout path, so the error names it.
+        assert_eq!(pick_guard(false, &empty, Some(&empty)), GuardHome::Source);
+        assert_eq!(pick_guard(false, &empty, None), GuardHome::Source);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn a_missing_or_old_state_is_stale() {
+        assert!(state_is_stale(None, 120));
+        assert!(state_is_stale(Some(121), 120));
+        assert!(!state_is_stale(Some(120), 120));
+        assert!(!state_is_stale(Some(0), 120));
+        // Without the bundled guard the app never measures on its own.
+        assert!(!is_bundled());
+    }
+
+    #[test]
+    fn python_is_the_first_that_exists() {
+        assert_eq!(first_existing(&["/no/such/python3", "/bin/sh", "/usr/bin/python3"]), PathBuf::from("/bin/sh"));
+        assert_eq!(first_existing(&["/no/such/a", "/no/such/b"]), PathBuf::from("/no/such/b"));
     }
 
     #[test]

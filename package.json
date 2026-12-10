@@ -1,7 +1,7 @@
 {
   "name": "disk-doctor",
   "private": true,
-  "version": "0.1.0",
+  "version": "0.2.0",
   "type": "module",
   "description": "CleanMyMac for the vibe coding era. macOS menubar app that audits agent-era developer cruft.",
   "scripts": {

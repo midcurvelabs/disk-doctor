@@ -29,9 +29,11 @@ Catalog path knowledge informed by the [Mole](https://github.com/tw93/Mole) proj
 
 ## Install
 
-On Rik's Mac: `bash install-app.sh` rebuilds the app and replaces the copy in `/Applications` (see "How this is updated" in [`guard/README.md`](guard/README.md)). The guard itself needs no install after a change.
+Download the latest `.dmg` from [Releases](../../releases), drag Disk Doctor into Applications and open it. The download carries its own copy of the guard, so scanning, cleaning and the Memory tab work with nothing else installed. It needs Python 3, which the Xcode Command Line Tools provide (`xcode-select --install`). The build is not notarized yet: see the release notes for the one-line first-launch step.
 
-Download the latest `.dmg` from [Releases](../../releases).
+A download never cleans on its own. The unattended guard (launchd, limits for heavy jobs, auto-clean of the groups you approve) is a source install: see [`guard/README.md`](guard/README.md).
+
+On Rik's Mac: `bash install-app.sh` rebuilds the app and replaces the copy in `/Applications` (see "How this is updated" in [`guard/README.md`](guard/README.md)). The guard itself needs no install after a change. With the source checkout in place the app talks to that guard, not to its bundled copy.
 
 Or build from source:
 
@@ -40,7 +42,7 @@ git clone https://github.com/midcurvelabs/disk-doctor
 cd disk-doctor
 pnpm install
 pnpm tauri dev      # local dev
-pnpm tauri build    # universal release binary in src-tauri/target/release/bundle/
+pnpm tauri build    # release app in src-tauri/target/release/bundle/
 ```
 
 Requires Node 20+, Rust 1.78+, pnpm, macOS 13+.
